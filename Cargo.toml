@@ -1,0 +1,18 @@
+[package]
+name = "oneshot"
+version = "0.1.0"
+edition = "2021"
+description = "Extremely lightweight screenshot daemon: global hotkey -> fullscreen crop overlay -> clipboard or PNG"
+license = "MIT"
+
+# Zero external crates by design. All platform APIs are called through
+# hand-written FFI to OS libraries that are already loaded (user32/gdi32 on
+# Windows, libxcb on Linux). That keeps the binary small, compile fast, and
+# idle memory down to the OS libraries' own shared pages.
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
