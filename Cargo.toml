@@ -5,10 +5,15 @@ edition = "2021"
 description = "Extremely lightweight screenshot daemon: global hotkey -> fullscreen crop overlay -> clipboard or PNG"
 license = "MIT"
 
-# Zero external crates by design. All platform APIs are called through
-# hand-written FFI to OS libraries that are already loaded (user32/gdi32 on
-# Windows, libxcb on Linux). That keeps the binary small, compile fast, and
-# idle memory down to the OS libraries' own shared pages.
+[dependencies]
+# Real DEFLATE compression for saved PNGs. Everything else (platform APIs,
+# clipboard, the capture/overlay hot path) is still hand-written FFI.
+png = "0.17.16"
+
+# Platform APIs are called through hand-written FFI to OS libraries that are
+# already loaded (user32/gdi32 on Windows, libxcb on Linux). That keeps the
+# binary small, compile fast, and idle memory down to the OS libraries' own
+# shared pages.
 
 [profile.release]
 opt-level = 3

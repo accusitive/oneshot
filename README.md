@@ -30,7 +30,7 @@ Modifiers: `ctrl`, `alt`, `shift`, `super`. Keys: `a–z`, `0–9`, `f1–f24`,
 Every choice below is in service of those two numbers. Measured on the
 development machine (Windows, 5760×1080 virtual screen, release build):
 
-- **168 KB** stripped executable, **zero external crates**
+- **~252 KB** stripped executable (includes the `png` compression stack)
 - Idle: **~1.5 MB private memory**, ~9 MB working set (mostly shared system
   DLL pages), **0% CPU** (single thread blocked in the OS event wait)
 - After an overlay closes, the working set is trimmed back to **~4 MB**
@@ -53,10 +53,11 @@ How:
   the daemon's steady-state footprint is just the process and shared libs.
   While owning a Linux clipboard selection only the *cropped* image is
   retained, and it's freed the moment another app takes ownership.
-- **PNG encoding is stored DEFLATE** (see `src/png.rs`): encoding is
-  memcpy-speed with no compressor in the binary. Trade-off: PNG files are
-  uncompressed (~4 bytes/pixel). If file size ever matters more than save
-  latency, that one module is the place to swap in real compression.
+- **PNG encoding uses real DEFLATE** via the `png` crate (see `src/png.rs`).
+  Rows are streamed in RGBA8 with the crate's default compression level, so
+  saved files are compressed instead of stored at ~4 bytes/pixel. Trade-off:
+  saving spends CPU compressing and the encoder stack adds ~84 KB to the
+  stripped binary; the capture/display hot path is unaffected.
 - **Clipboard:** Windows uses `CF_DIB` (the system owns the copy, we free
   ours immediately). Linux serves `image/png` via the ICCCM **INCR**
   protocol for large images, since a single `ChangeProperty` request is
@@ -98,7 +99,8 @@ Run `oneshot.exe`; it appears in the tray. For autostart, put a shortcut in
   setup is one X screen). Wayland has no equivalent global-grab/root-capture
   model and is out of scope for now.
 - Linux clipboard offers `TARGETS` + `image/png` only (no `PRIMARY`).
-- PNGs are stored uncompressed by design (see above).
+- PNG compression uses the `png` crate's default settings; no CLI control
+  over compression level yet.
 - Possible speedups not yet done: DXGI desktop duplication on Windows and
   MIT-SHM `GetImage`/`PutImage` on Linux would avoid the remaining copies.
 - Possible features not yet done: delayed capture, selection-size label,
