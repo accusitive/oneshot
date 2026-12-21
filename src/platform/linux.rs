@@ -455,6 +455,7 @@ struct Overlay {
     drag_start: (i32, i32),
     drag_cur: (i32, i32),
     first_expose_pending: bool,
+    scratch: Vec<u8>,
 }
 
 impl Overlay {
@@ -633,91 +634,162 @@ fn grab_status(conn: *mut Conn, cookie: Cookie, is_keyboard: bool) -> i32 {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Transform {
-    Copy,
-    /// Slightly dimmed to 75% brightness (the overlay's base state).
-    Dim,
+/// Colour of the selection border at (x, y), or None for selection content.
+/// Matches the original draw order: 2px black inner edge, then a 1px white
+/// inset line for selections large enough to hold it.
+fn selection_border_color(x: i32, y: i32, l: i32, t: i32, r: i32, b: i32) -> Option<[u8; 4]> {
+    let w = r - l;
+    let h = b - t;
+    if w > 6 && h > 6 {
+        let white = ((y == t + 2 || y == b - 3) && x >= l + 2 && x <= r - 3)
+            || ((x == l + 2 || x == r - 3) && y >= t + 2 && y <= b - 3);
+        if white {
+            return Some([255, 255, 255, 255]);
+        }
+    }
+    if x < l + 2 || x >= r - 2 || y < t + 2 || y >= b - 2 {
+        Some([0, 0, 0, 255])
+    } else {
+        None
+    }
 }
 
-/// Put a region of the capture frame to the overlay window, reading through
-/// the frame stride (Copy, full brightness) or lightly dimmed (Dim). Tiles stay
-/// under the per-request size limit; a reusable scratch buffer receives
-/// any tile that is not a contiguous slice of the frame.
-#[allow(clippy::too_many_arguments)]
-fn put_frame_tiles(
-    d: &Daemon,
-    ov: &Overlay,
-    sx: u32,
-    sy: u32,
-    w: u32,
-    h: u32,
-    dx: i16,
-    dy: i16,
-    transform: Transform,
-    scratch: &mut Vec<u8>,
-) {
-    if w == 0 || h == 0 {
+fn union_rect(a: Option<SelRect>, b: Option<SelRect>, width: i32, height: i32) -> Option<SelRect> {
+    let mut out: Option<SelRect> = None;
+    for rect in [a, b].into_iter().flatten() {
+        let (l, t, r, b) = rect;
+        if r <= l || b <= t {
+            continue;
+        }
+        out = Some(match out {
+            Some((ol, ot, or, ob)) => (ol.min(l), ot.min(t), or.max(r), ob.max(b)),
+            None => (l, t, r, b),
+        });
+    }
+    let (l, t, r, b) = out?;
+    let l = l.clamp(0, width);
+    let t = t.clamp(0, height);
+    let r = r.clamp(0, width);
+    let b = b.clamp(0, height);
+    if r > l && b > t {
+        Some((l, t, r, b))
+    } else {
+        None
+    }
+}
+
+/// Composite `region` of the overlay in a single pass: dimmed frame outside
+/// the current selection, full brightness inside, plus the border. Every
+/// pixel is written exactly once with its final colour, so resizing the
+/// selection never flashes an intermediate dimmed/bright state.
+fn paint_region(d: &Daemon, ov: &mut Overlay, region: SelRect) {
+    let width = d.width as i32;
+    let height = d.height as i32;
+    let l = region.0.clamp(0, width);
+    let t = region.1.clamp(0, height);
+    let r = region.2.clamp(0, width);
+    let b = region.3.clamp(0, height);
+    let rw = (r - l) as u32;
+    let rh = (b - t) as u32;
+    if rw == 0 || rh == 0 {
         return;
     }
-    let row_bytes = w as usize * 4;
+    let sel = if ov.dragging || ov.sel.is_some() {
+        ov.current_rect(width, height)
+            .filter(|s| s.2 > s.0 && s.3 > s.1)
+    } else {
+        None
+    };
+    let frame_stride = ov.frame_stride;
+    let data_ptr = ov.frame.data_ptr();
+    let (window, gc) = (ov.window, ov.gc);
+    let scratch = &mut ov.scratch;
+    let row_bytes = rw as usize * 4;
     let (tile_w, tile_h) = if row_bytes > 60_000 {
         (15_000u32, 1u32)
     } else {
         let rows = (60_000 / row_bytes).max(1) as u32;
-        (w, rows.min(h))
+        (rw, rows.min(rh))
     };
-    let data_ptr = ov.frame.data_ptr();
     unsafe {
         let mut ly = 0u32;
-        while ly < h {
-            let cur_h = tile_h.min(h - ly);
+        while ly < rh {
+            let cur_h = tile_h.min(rh - ly);
             let mut lx = 0u32;
-            while lx < w {
-                let cur_w = tile_w.min(w - lx);
-                let dst_x = dx + lx as i16;
-                let dst_y = dy + ly as i16;
-                let contiguous =
-                    transform == Transform::Copy && ov.frame_stride == (w as usize) * 4 && lx == 0 && cur_w == w;
-                let src_ptr: *const u8 = if contiguous {
-                    data_ptr.add(((sy + ly) as usize) * ov.frame_stride + (sx as usize) * 4)
-                } else {
-                    let need = (cur_w * cur_h * 4) as usize;
-                    scratch.clear();
-                    scratch.resize(need, 0);
-                    for row in 0..cur_h as usize {
-                        let src_off = ((sy + ly) as usize + row) * ov.frame_stride
-                            + ((sx + lx) as usize) * 4;
-                        let src = std::slice::from_raw_parts(data_ptr.add(src_off), (cur_w * 4) as usize);
-                        let dst_off = row * (cur_w as usize * 4);
-                        let dst = &mut scratch[dst_off..dst_off + (cur_w * 4) as usize];
-                        if transform == Transform::Dim {
+            while lx < rw {
+                let cur_w = tile_w.min(rw - lx);
+                let dx = l + lx as i32;
+                let dy = t + ly as i32;
+                let tile_r = dx + cur_w as i32;
+                let tile_b = dy + cur_h as i32;
+                let tile_row_bytes = cur_w as usize * 4;
+                let need = tile_row_bytes * cur_h as usize;
+                scratch.clear();
+                scratch.resize(need, 0);
+                // 0 = dimmed, 1 = bright interior, 2 = mixed (border/edge tile)
+                let mode = match sel {
+                    Some((sl, st, sr, sb)) if dx < sr && tile_r > sl && dy < sb && tile_b > st => {
+                        if dx >= sl + 3 && tile_r <= sr - 3 && dy >= st + 3 && tile_b <= sb - 3 {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    _ => 0,
+                };
+                for row in 0..cur_h as usize {
+                    let y = dy + row as i32;
+                    let src_off = (dy + row as i32) as usize * frame_stride + dx as usize * 4;
+                    let src = std::slice::from_raw_parts(data_ptr.add(src_off), tile_row_bytes);
+                    let dst_off = row * tile_row_bytes;
+                    let dst = &mut scratch[dst_off..dst_off + tile_row_bytes];
+                    match mode {
+                        1 => dst.copy_from_slice(src),
+                        0 => {
                             for (dpx, spx) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
                                 dpx[0] = ((spx[0] as u16 * 3) >> 2) as u8;
                                 dpx[1] = ((spx[1] as u16 * 3) >> 2) as u8;
                                 dpx[2] = ((spx[2] as u16 * 3) >> 2) as u8;
                                 dpx[3] = 255;
                             }
-                        } else {
-                            dst.copy_from_slice(src);
+                        }
+                        _ => {
+                            let (sl, st, sr, sb) = sel.unwrap();
+                            for (col, (dpx, spx)) in
+                                dst.chunks_exact_mut(4).zip(src.chunks_exact(4)).enumerate()
+                            {
+                                let x = dx + col as i32;
+                                if x >= sl && x < sr && y >= st && y < sb {
+                                    if let Some(color) =
+                                        selection_border_color(x, y, sl, st, sr, sb)
+                                    {
+                                        dpx.copy_from_slice(&color);
+                                    } else {
+                                        dpx.copy_from_slice(spx);
+                                    }
+                                } else {
+                                    dpx[0] = ((spx[0] as u16 * 3) >> 2) as u8;
+                                    dpx[1] = ((spx[1] as u16 * 3) >> 2) as u8;
+                                    dpx[2] = ((spx[2] as u16 * 3) >> 2) as u8;
+                                    dpx[3] = 255;
+                                }
+                            }
                         }
                     }
-                    scratch.as_ptr()
-                };
-                let len = (cur_w * cur_h * 4) as usize;
+                }
                 xcb_put_image(
                     d.conn,
                     IMAGE_FORMAT_ZPIXMAP,
-                    ov.window,
-                    ov.gc,
+                    window,
+                    gc,
                     cur_w as u16,
                     cur_h as u16,
-                    dst_x,
-                    dst_y,
+                    dx as i16,
+                    dy as i16,
                     0,
                     d.depth,
-                    len as u16,
-                    src_ptr,
+                    need as u16,
+                    scratch.as_ptr(),
                 );
                 lx += cur_w;
             }
@@ -726,88 +798,8 @@ fn put_frame_tiles(
     }
 }
 
-fn fill_solid(
-    d: &Daemon,
-    ov: &Overlay,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-    color: [u8; 4],
-    scratch: &mut Vec<u8>,
-) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    let row_bytes = w as usize * 4;
-    let tile_h = if row_bytes > 60_000 { 1 } else { ((60_000 / row_bytes).max(1) as u32).min(h) };
-    let tile_w = if row_bytes > 60_000 { 15_000 } else { w };
-    let mut ly = 0u32;
-    while ly < h {
-        let cur_h = tile_h.min(h - ly);
-        let mut lx = 0u32;
-        while lx < w {
-            let cur_w = tile_w.min(w - lx);
-            let need = (cur_w * cur_h * 4) as usize;
-            scratch.clear();
-            scratch.resize(need, 0);
-            for px in scratch.chunks_exact_mut(4) {
-                px.copy_from_slice(&color);
-            }
-            unsafe {
-                xcb_put_image(
-                    d.conn,
-                    IMAGE_FORMAT_ZPIXMAP,
-                    ov.window,
-                    ov.gc,
-                    cur_w as u16,
-                    cur_h as u16,
-                    (x + lx as i32) as i16,
-                    (y + ly as i32) as i16,
-                    0,
-                    d.depth,
-                    need as u16,
-                    scratch.as_ptr(),
-                );
-            }
-            lx += cur_w;
-        }
-        ly += cur_h;
-    }
-}
-
-fn paint_overlay(d: &Daemon, ov: &Overlay) {
-    let (w, h) = (d.width as i32, d.height as i32);
-    let mut scratch: Vec<u8> = Vec::with_capacity(65_536);
-    let rect = ov.current_rect(w, h);
-    let has_selection = ov.dragging || ov.sel.is_some();
-    // The whole overlay is slightly dimmed (75% brightness); this single
-    // dimmed pass is also the first frame.
-    put_frame_tiles(d, ov, 0, 0, d.width, d.height, 0, 0, Transform::Dim, &mut scratch);
-    if has_selection {
-        if let Some((l, t, r, b)) = rect {
-            if r > l && b > t {
-                // Repaint the selection at full brightness ("undimmed").
-                put_frame_tiles(
-                    d, ov, l as u32, t as u32, (r - l) as u32, (b - t) as u32,
-                    l as i16, t as i16, Transform::Copy, &mut scratch,
-                );
-                // Border: 2px black inside the edge, 1px white inset.
-                let black = [0, 0, 0, 255];
-                let white = [255, 255, 255, 255];
-                fill_solid(d, ov, l, t, (r - l) as u32, 2, black, &mut scratch);
-                fill_solid(d, ov, l, b - 2, (r - l) as u32, 2, black, &mut scratch);
-                fill_solid(d, ov, l, t, 2, (b - t) as u32, black, &mut scratch);
-                fill_solid(d, ov, r - 2, t, 2, (b - t) as u32, black, &mut scratch);
-                if r - l > 6 && b - t > 6 {
-                    fill_solid(d, ov, l + 2, t + 2, (r - l - 4) as u32, 1, white, &mut scratch);
-                    fill_solid(d, ov, l + 2, b - 3, (r - l - 4) as u32, 1, white, &mut scratch);
-                    fill_solid(d, ov, l + 2, t + 2, 1, (b - t - 4) as u32, white, &mut scratch);
-                    fill_solid(d, ov, r - 3, t + 2, 1, (b - t - 4) as u32, white, &mut scratch);
-                }
-            }
-        }
-    }
+fn paint_overlay(d: &Daemon, ov: &mut Overlay) {
+    paint_region(d, ov, (0, 0, d.width as i32, d.height as i32));
 }
 
 fn extract_crop(d: &Daemon, ov: &Overlay, rect: SelRect) -> Option<Frame> {
@@ -1001,10 +993,10 @@ fn start_overlay(d: &Daemon, overlay: &mut Option<Overlay>) {
             drag_start: (0, 0),
             drag_cur: (0, 0),
             first_expose_pending: true,
+            scratch: Vec::with_capacity(65_536),
         };
         // Paint BEFORE flush: map + first-frame pixels go out in one batch.
-        paint_overlay(d, &ov);
-        let _ = &mut ov;
+        paint_overlay(d, &mut ov);
         *overlay = Some(ov);
         xcb_flush(d.conn);
     }
@@ -1442,9 +1434,17 @@ pub fn run(cfg: Config) -> i32 {
                             let x = (ev_i16(&ev, 24) as i32).clamp(0, d.width as i32);
                             let y = (ev_i16(&ev, 26) as i32).clamp(0, d.height as i32);
                             if (x, y) != ov.drag_cur {
+                                let old = ov.current_rect(d.width as i32, d.height as i32);
                                 ov.drag_cur = (x, y);
-                                paint_overlay(&d, ov);
-                                xcb_flush(conn);
+                                let new = ov.current_rect(d.width as i32, d.height as i32);
+                                // Only the old and new selection areas changed; repaint
+                                // their union so the rest of the screen is untouched.
+                                if let Some(region) =
+                                    union_rect(old, new, d.width as i32, d.height as i32)
+                                {
+                                    paint_region(&d, ov, region);
+                                    xcb_flush(conn);
+                                }
                             }
                         }
                     }
@@ -1458,7 +1458,11 @@ pub fn run(cfg: Config) -> i32 {
                                     ov.first_expose_pending = false;
                                 }
                             } else {
-                                paint_overlay(&d, ov);
+                                let ex = ev_u16(&ev, 8) as i32;
+                                let ey = ev_u16(&ev, 10) as i32;
+                                let ew = ev_u16(&ev, 12) as i32;
+                                let eh = ev_u16(&ev, 14) as i32;
+                                paint_region(&d, ov, (ex, ey, ex + ew, ey + eh));
                                 xcb_flush(conn);
                             }
                         }

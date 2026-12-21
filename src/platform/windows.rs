@@ -278,6 +278,9 @@ extern "system" {
     fn CreatePen(style: u32, width: i32, color: u32) -> Hw;
     fn GetStockObject(id: i32) -> Hw;
     fn FillRect(dc: Hdc, rect: *const Rect, brush: Hw) -> i32;
+    fn ExcludeClipRect(dc: Hdc, l: i32, t: i32, r: i32, b: i32) -> i32;
+    fn SaveDC(dc: Hdc) -> i32;
+    fn RestoreDC(dc: Hdc, saved: i32) -> i32;
     fn Rectangle(dc: Hdc, l: i32, t: i32, r: i32, b: i32) -> i32;
     fn CreateDIBSection(dc: Hdc, info: *const BitmapInfoHeader, usage: u32, bits: *mut *mut std::ffi::c_void, file: Hw, off: u32) -> Hw;
     fn CreateIconIndirect(info: *const IconInfo) -> Hw;
@@ -704,6 +707,41 @@ fn current_rect(st: &WinState) -> Option<(i32, i32, i32, i32)> {
     })
 }
 
+/// Invalidate just the bounding union of the previous and new selection
+/// rects (inflated slightly for the wide border pen), clipped to the overlay.
+fn invalidate_selection_damage(
+    hwnd: Hw,
+    old: Option<(i32, i32, i32, i32)>,
+    new: Option<(i32, i32, i32, i32)>,
+    width: i32,
+    height: i32,
+) {
+    let mut bounds: Option<(i32, i32, i32, i32)> = None;
+    for (l, t, r, b) in [old, new].into_iter().flatten() {
+        if r <= l || b <= t {
+            continue;
+        }
+        bounds = Some(match bounds {
+            Some((ol, ot, or, ob)) => (ol.min(l), ot.min(t), or.max(r), ob.max(b)),
+            None => (l, t, r, b),
+        });
+    }
+    let Some((l, t, r, b)) = bounds else {
+        return;
+    };
+    let rect = Rect {
+        left: (l - 2).clamp(0, width),
+        top: (t - 2).clamp(0, height),
+        right: (r + 2).clamp(0, width),
+        bottom: (b + 2).clamp(0, height),
+    };
+    if rect.right > rect.left && rect.bottom > rect.top {
+        unsafe {
+            InvalidateRect(hwnd, &rect, 0);
+        }
+    }
+}
+
 /// Copy a region of the capture surface into a fresh cropped GDI bitmap in
 /// `mem_dc` (caller owns mem_dc/bmp/prev and must clean up).
 unsafe fn cropped_bitmap(
@@ -916,9 +954,17 @@ fn paint_overlay(hwnd: Hw) {
         if dc.is_null() {
             return;
         }
-        // Base layer: dimmed copy once built, pristine capture until then.
-        let base_dc = if cap.dim_built { cap.dim_dc } else { cap.dc };
-        BitBlt(dc, 0, 0, cap.width, cap.height, base_dc, 0, 0, SRCCOPY);
+        // rcPaint is the bounding box of the invalidated area. With partial
+        // invalidation during a drag this is just the changed selection area,
+        // not the whole desktop. The DC's clip is the exact update region.
+        let pl = ps.paint_rect.left;
+        let pt = ps.paint_rect.top;
+        let pr = ps.paint_rect.right;
+        let pb = ps.paint_rect.bottom;
+        if pr <= pl || pb <= pt {
+            EndPaint(hwnd, &ps);
+            return;
+        }
         let rect = if st.dragging {
             let (x0, y0) = st.drag_start;
             let (x1, y1) = st.drag_cur;
@@ -930,14 +976,34 @@ fn paint_overlay(hwnd: Hw) {
             ))
         } else {
             st.sel
-        };
-        if let Some((l, t, r, b)) = rect {
-            if r > l && b > t {
-                // Restore the selection region to full brightness from the
-                // pristine capture surface.
-                BitBlt(dc, l, t, r - l, b - t, cap.dc, l, t, SRCCOPY);
-                draw_border(dc, l, t, r, b);
+        }
+        .filter(|(l, t, r, b)| r > l && b > t);
+        // Base layer: dimmed copy once built, pristine capture until then.
+        let base_dc = if cap.dim_built { cap.dim_dc } else { cap.dc };
+        // Keep the dim pass off the selection so bright pixels are never
+        // briefly dimmed during a resize (that intermediate state flickers).
+        let saved = if let Some((l, t, r, b)) = rect {
+            let s = SaveDC(dc);
+            if s != 0 && ExcludeClipRect(dc, l, t, r, b) != 0 {
+                s
+            } else {
+                if s != 0 {
+                    RestoreDC(dc, s);
+                }
+                0
             }
+        } else {
+            0
+        };
+        BitBlt(dc, pl, pt, pr - pl, pb - pt, base_dc, pl, pt, SRCCOPY);
+        if saved != 0 {
+            RestoreDC(dc, saved);
+        }
+        if let Some((l, t, r, b)) = rect {
+            // Restore the selection region to full brightness from the
+            // pristine capture surface, then draw its border on top.
+            BitBlt(dc, l, t, r - l, b - t, cap.dc, l, t, SRCCOPY);
+            draw_border(dc, l, t, r, b);
         }
         EndPaint(hwnd, &ps);
     }
@@ -976,9 +1042,11 @@ extern "system" fn overlay_proc(hwnd: Hw, msg: u32, wp: usize, lp: isize) -> isi
             if st.dragging {
                 let (x, y) = point_from_lparam(lp);
                 if (x, y) != st.drag_cur {
+                    let old = current_rect(&st);
                     st.drag_cur = (x, y);
-                    unsafe {
-                        InvalidateRect(hwnd, null(), 0);
+                    let new = current_rect(&st);
+                    if let Some(cap) = st.cap.as_ref() {
+                        invalidate_selection_damage(hwnd, old, new, cap.width, cap.height);
                     }
                 }
             }
