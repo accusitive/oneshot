@@ -64,7 +64,6 @@ struct WndClassW {
 struct PaintStruct {
     dc: Hdc,
     erase: i32,
-    _pad0: i32,
     paint_rect: Rect,
     restore: i32,
     inc_update: i32,
