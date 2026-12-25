@@ -1,4 +1,4 @@
-//! Windows backend: raw Win32 FFI, no crates.
+//! Windows backend: Win32 via the official `windows` crate.
 //!
 //! Daemon shape (every choice serves idle memory + time-to-first-frame):
 //!   * One thread, blocked in GetMessageW. No timer, no worker, no polling.
@@ -14,299 +14,89 @@
 //!     once at startup; the hot path (hotkey -> overlay) allocates nothing
 //!     but the GDI capture surface it immediately paints from.
 
+use std::ffi::c_void;
 use std::path::PathBuf;
-use std::ptr::{null, null_mut};
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, GlobalFree, HANDLE,
+    HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    AlphaBlend, BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateDIBSection, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, ExcludeClipRect,
+    FillRect, GetDC, GetDIBits, GetStockObject, InvalidateRect, Rectangle, ReleaseDC, RestoreDC,
+    SaveDC, SelectObject, UpdateWindow, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::Console::{
+    AllocConsole, AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_DIB;
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL,
+    VK_ESCAPE, VK_RETURN,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, TrackPopupMenu, TranslateMessage, HCURSOR, HICON, HWND_MESSAGE, HWND_TOPMOST,
+    ICONINFO, IDC_CROSS, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
 
 use crate::config::{Config, Hotkey, Key};
 use crate::frame::Frame;
 
-type Hw = *mut std::ffi::c_void; // HWND / HICON / HBITMAP / HGLOBAL / HMENU ...
-type Hdc = *mut std::ffi::c_void;
-type WndProc = extern "system" fn(Hw, u32, usize, isize) -> isize;
-
-#[repr(C)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-#[repr(C)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-#[repr(C)]
-struct Msg {
-    hwnd: Hw,
-    message: u32,
-    _pad: u32,
-    wparam: usize,
-    lparam: isize,
-    time: u32,
-    pt: Point,
-    l_private: u32,
-}
-#[repr(C)]
-struct WndClassW {
-    style: u32,
-    lpfn: WndProc,
-    cb_cls_extra: i32,
-    cb_wnd_extra: i32,
-    instance: Hw,
-    icon: Hw,
-    cursor: Hw,
-    background: Hw,
-    menu_name: *const u16,
-    class_name: *const u16,
-}
-#[repr(C)]
-struct PaintStruct {
-    dc: Hdc,
-    erase: i32,
-    paint_rect: Rect,
-    restore: i32,
-    inc_update: i32,
-    reserved: [u8; 32],
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct BitmapInfoHeader {
-    size: u32,
-    width: i32,
-    height: i32,
-    planes: u16,
-    bit_count: u16,
-    compression: u32,
-    size_image: u32,
-    x_pels: i32,
-    y_pels: i32,
-    clr_used: u32,
-    clr_important: u32,
-}
-#[repr(C)]
-struct IconInfo {
-    f_icon: i32,
-    x_hotspot: u32,
-    y_hotspot: u32,
-    mask: Hw,
-    color: Hw,
-}
-#[repr(C)]
-struct NotifyIconData {
-    cb_size: u32,
-    hwnd: Hw,
-    id: u32,
-    flags: u32,
-    callback: u32,
-    icon: Hw,
-    tip: [u16; 128],
-    state: u32,
-    state_mask: u32,
-    info: [u16; 256],
-    version: u32,
-    info_title: [u16; 64],
-    info_flags: u32,
-    guid: [u8; 16],
-    balloon: Hw,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct SystemTime {
-    year: u16,
-    month: u16,
-    day_of_week: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
-    milliseconds: u16,
-}
-
-const WM_DESTROY: u32 = 0x0002;
-const WM_CLOSE: u32 = 0x0010;
-const WM_PAINT: u32 = 0x000F;
-const WM_ERASEBKGND: u32 = 0x0014;
-const WM_KEYDOWN: u32 = 0x0100;
-const WM_COMMAND: u32 = 0x0111;
 const WM_USER: u32 = 0x0400;
-const WM_TRAY: u32 = WM_USER + 100;
-const WM_HOTKEY: u32 = 0x0312;
-const WM_LBUTTONDOWN: u32 = 0x0201;
-const WM_LBUTTONUP: u32 = 0x0202;
-const WM_LBUTTONDBLCLK: u32 = 0x0203;
-const WM_MOUSEMOVE: u32 = 0x0200;
-const WM_RBUTTONUP: u32 = 0x0205;
-const WM_CONTEXTMENU: u32 = 0x007B;
-
-const WS_POPUP: u32 = 0x8000_0000;
-const WS_EX_TOPMOST: u32 = 0x0000_0008;
-const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
-const SW_SHOW: i32 = 5;
-const SRCCOPY: u32 = 0x00CC_0020;
-const DIB_RGB_COLORS: u32 = 0;
-const CF_DIB: u32 = 8;
-const GMEM_MOVEABLE: u32 = 0x0002;
-const MOD_ALT: u32 = 0x0001;
-const MOD_CONTROL: u32 = 0x0002;
-const MOD_SHIFT: u32 = 0x0004;
-const MOD_WIN: u32 = 0x0008;
-const MOD_NOREPEAT: u32 = 0x4000;
-const VK_RETURN: u32 = 0x0D;
-const VK_ESCAPE: u32 = 0x1B;
-const VK_CONTROL: u32 = 0x11;
-const SM_XVIRTUALSCREEN: i32 = 76;
-const SM_YVIRTUALSCREEN: i32 = 77;
-const SM_CXVIRTUALSCREEN: i32 = 78;
-const SM_CYVIRTUALSCREEN: i32 = 79;
-const NIM_ADD: u32 = 0;
-const NIM_DELETE: u32 = 2;
-const NIF_MESSAGE: u32 = 0x01;
-const NIF_ICON: u32 = 0x02;
-const NIF_TIP: u32 = 0x04;
-const MF_STRING: u32 = 0x0000;
-const TPM_RETURNCMD: u32 = 0x0100;
-const TPM_RIGHTBUTTON: u32 = 0x0002;
+const WM_TRAY_MSG: u32 = WM_USER + 100;
 const ID_TAKE: usize = 1001;
 const ID_QUIT: usize = 1002;
 const TRAY_ID: u32 = 1;
-const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
-const NULL_BRUSH: usize = 5;
-const ERROR_ALREADY_EXISTS: u32 = 183;
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetModuleHandleW(name: *const u16) -> Hw;
-    fn GetLocalTime(out: *mut SystemTime);
-    fn CreateMutexW(attrs: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> Hw;
-    fn GetLastError() -> u32;
-    fn GlobalAlloc(flags: u32, bytes: usize) -> Hw;
-    fn GlobalLock(mem: Hw) -> *mut std::ffi::c_void;
-    fn GlobalUnlock(mem: Hw) -> i32;
-    fn GlobalFree(mem: Hw) -> Hw;
-    fn GetCurrentProcess() -> Hw;
-    fn OutputDebugStringW(s: *const u16);
-    fn AttachConsole(process_id: u32) -> i32;
-    fn AllocConsole() -> i32;
-    fn SetStdHandle(which: u32, handle: Hw) -> i32;
-    fn CreateFileW(
-        name: *const u16,
-        access: u32,
-        share: u32,
-        security: *const std::ffi::c_void,
-        creation: u32,
-        flags: u32,
-        template: Hw,
-    ) -> Hw;
-}
-#[link(name = "psapi")]
-extern "system" {
-    fn EmptyWorkingSet(process: Hw) -> i32;
-}
-#[link(name = "user32")]
-extern "system" {
-    fn RegisterClassW(wc: *const WndClassW) -> u16;
-    fn CreateWindowExW(
-        ex_style: u32,
-        class: *const u16,
-        name: *const u16,
-        style: u32,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        parent: Hw,
-        menu: Hw,
-        instance: Hw,
-        param: *const std::ffi::c_void,
-    ) -> Hw;
-    fn DestroyWindow(hwnd: Hw) -> i32;
-    fn DefWindowProcW(hwnd: Hw, msg: u32, wp: usize, lp: isize) -> isize;
-    fn ShowWindow(hwnd: Hw, cmd: i32) -> i32;
-    fn UpdateWindow(hwnd: Hw) -> i32;
-    fn SetWindowPos(hwnd: Hw, insert_after: Hw, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
-    fn SetForegroundWindow(hwnd: Hw) -> i32;
-    fn SetFocus(hwnd: Hw) -> Hw;
-    fn SetCapture(hwnd: Hw) -> Hw;
-    fn ReleaseCapture() -> i32;
-    fn GetCursorPos(pt: *mut Point) -> i32;
-    fn GetMessageW(msg: *mut Msg, hwnd: Hw, min: u32, max: u32) -> i32;
-    fn TranslateMessage(msg: *const Msg) -> i32;
-    fn DispatchMessageW(msg: *const Msg) -> isize;
-    fn PostQuitMessage(code: i32);
-    fn PostMessageW(hwnd: Hw, msg: u32, wp: usize, lp: isize) -> i32;
-    fn RegisterHotKey(hwnd: Hw, id: i32, mods: u32, vk: u32) -> i32;
-    fn UnregisterHotKey(hwnd: Hw, id: i32) -> i32;
-    fn GetKeyState(vk: i32) -> i16;
-    fn InvalidateRect(hwnd: Hw, rect: *const Rect, erase: i32) -> i32;
-    fn BeginPaint(hwnd: Hw, ps: *mut PaintStruct) -> Hdc;
-    fn EndPaint(hwnd: Hw, ps: *const PaintStruct) -> i32;
-    fn GetSystemMetrics(index: i32) -> i32;
-    fn LoadIconW(instance: Hw, name: *const u16) -> Hw;
-    fn LoadCursorW(instance: Hw, name: *const u16) -> Hw;
-    fn DestroyIcon(icon: Hw) -> i32;
-    fn CreatePopupMenu() -> Hw;
-    fn AppendMenuW(menu: Hw, flags: u32, id: usize, item: *const u16) -> i32;
-    fn TrackPopupMenu(menu: Hw, flags: u32, x: i32, y: i32, reserved: i32, hwnd: Hw, rect: *const Rect) -> u32;
-    fn DestroyMenu(menu: Hw) -> i32;
-    fn OpenClipboard(hwnd: Hw) -> i32;
-    fn EmptyClipboard() -> i32;
-    fn SetClipboardData(format: u32, mem: Hw) -> Hw;
-    fn CloseClipboard() -> i32;
-}
-#[link(name = "shell32")]
-extern "system" {
-    fn Shell_NotifyIconW(op: u32, data: *mut NotifyIconData) -> i32;
-}
-#[link(name = "msimg32")]
-extern "system" {
-    fn AlphaBlend(dc: Hdc, x: i32, y: i32, w: i32, h: i32, src: Hdc, sx: i32, sy: i32, sw: i32, sh: i32, blend: u32) -> i32;
-}
-#[link(name = "gdi32")]
-extern "system" {
-    fn GetDC(hwnd: Hw) -> Hdc;
-    fn ReleaseDC(hwnd: Hw, dc: Hdc) -> i32;
-    fn CreateCompatibleDC(dc: Hdc) -> Hdc;
-    fn DeleteDC(dc: Hdc) -> i32;
-    fn CreateCompatibleBitmap(dc: Hdc, w: i32, h: i32) -> Hw;
-    fn CreateBitmap(w: i32, h: i32, planes: u32, bpp: u32, bits: *const std::ffi::c_void) -> Hw;
-    fn DeleteObject(obj: Hw) -> i32;
-    fn SelectObject(dc: Hdc, obj: Hw) -> Hw;
-    fn BitBlt(dc: Hdc, x: i32, y: i32, w: i32, h: i32, src: Hdc, sx: i32, sy: i32, rop: u32) -> i32;
-    fn CreateSolidBrush(color: u32) -> Hw;
-    fn CreatePen(style: u32, width: i32, color: u32) -> Hw;
-    fn GetStockObject(id: i32) -> Hw;
-    fn FillRect(dc: Hdc, rect: *const Rect, brush: Hw) -> i32;
-    fn ExcludeClipRect(dc: Hdc, l: i32, t: i32, r: i32, b: i32) -> i32;
-    fn SaveDC(dc: Hdc) -> i32;
-    fn RestoreDC(dc: Hdc, saved: i32) -> i32;
-    fn Rectangle(dc: Hdc, l: i32, t: i32, r: i32, b: i32) -> i32;
-    fn CreateDIBSection(dc: Hdc, info: *const BitmapInfoHeader, usage: u32, bits: *mut *mut std::ffi::c_void, file: Hw, off: u32) -> Hw;
-    fn CreateIconIndirect(info: *const IconInfo) -> Hw;
-    fn GetDIBits(dc: Hdc, bmp: Hw, start: u32, lines: u32, bits: *mut std::ffi::c_void, info: *mut BitmapInfoHeader, usage: u32) -> i32;
-}
 
 struct Capture {
-    dc: Hdc,
-    bmp: Hw,
-    prev: Hw,
+    dc: HDC,
+    bmp: HBITMAP,
+    prev: HGDIOBJ,
     /// Dimmed copy of the capture, built after the first frame is shown
     /// (see trigger_capture). Until then `dim_dc == dc` (pristine).
     /// Painting: BitBlt(dim_dc) full frame + BitBlt(dc) over the selection.
     /// (Partial-alpha AlphaBlend onto a BeginPaint window DC proved
     /// unreliable on this platform; memory-DC blending is exact.)
-    dim_dc: Hdc,
-    dim_bmp: Hw,
-    dim_prev: Hw,
+    dim_dc: HDC,
+    dim_bmp: HBITMAP,
+    dim_prev: HGDIOBJ,
     dim_built: bool,
     width: i32,
     height: i32,
 }
 
 struct WinState {
-    tray: Hw,
-    overlay: Hw,
-    icon: Hw,
+    tray: HWND,
+    overlay: HWND,
+    icon: HICON,
     cfg: Config,
     save_dir: PathBuf,
     cap: Option<Capture>,
@@ -316,7 +106,7 @@ struct WinState {
     drag_start: (i32, i32),
     drag_cur: (i32, i32),
     // Persistent 1x1 black bitmap DC used for AlphaBlend dimming.
-    dim_dc: Hdc,
+    dim_dc: HDC,
     hotkey_ids: Vec<i32>,
 }
 
@@ -333,16 +123,16 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn leaked_wide(s: &str) -> &'static [u16] {
-    Box::leak(wide(s).into_boxed_slice())
-}
-
 fn debug_log(msg: &str) {
     let w = wide(msg);
     unsafe {
-        OutputDebugStringW(w.as_ptr());
+        OutputDebugStringW(PCWSTR(w.as_ptr()));
         eprintln!("{msg}");
     }
+}
+
+fn module_instance() -> HINSTANCE {
+    unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() }
 }
 
 /// For --help/--version/errors: make sure stdout/stderr actually go
@@ -353,49 +143,61 @@ fn debug_log(msg: &str) {
 /// from Explorer never pops a console window.
 pub fn attach_parent_console() {
     unsafe {
-        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
             return;
         }
-        if AllocConsole() == 0 {
+        if AllocConsole().is_err() {
             return;
         }
-        const GENERIC_WRITE: u32 = 0x4000_0000;
-        const GENERIC_READ: u32 = 0x8000_0000;
-        const FILE_SHARE_WRITE: u32 = 0x2;
-        const FILE_SHARE_READ: u32 = 0x1;
-        const OPEN_EXISTING: u32 = 3;
-        let conout = wide("CONOUT$");
-        let out = CreateFileW(conout.as_ptr(), GENERIC_WRITE, FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut());
-        if !out.is_null() {
-            SetStdHandle(u32::MAX - 10, out); // STD_OUTPUT_HANDLE (-11)
-            let err = CreateFileW(conout.as_ptr(), GENERIC_WRITE, FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut());
-            if !err.is_null() {
-                SetStdHandle(u32::MAX - 11, err); // STD_ERROR_HANDLE (-12)
+        let conout = w!("CONOUT$");
+        if let Ok(out) = CreateFileW(
+            conout,
+            GENERIC_WRITE.0,
+            FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        ) {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, out);
+            if let Ok(err) = CreateFileW(
+                conout,
+                GENERIC_WRITE.0,
+                FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            ) {
+                let _ = SetStdHandle(STD_ERROR_HANDLE, err);
             }
         }
-        let conin = wide("CONIN$");
-        let inp = CreateFileW(conin.as_ptr(), GENERIC_READ, FILE_SHARE_READ, null(), OPEN_EXISTING, 0, null_mut());
-        if !inp.is_null() {
-            SetStdHandle(u32::MAX - 9, inp); // STD_INPUT_HANDLE (-10)
+        if let Ok(inp) = CreateFileW(
+            w!("CONIN$"),
+            GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        ) {
+            let _ = SetStdHandle(STD_INPUT_HANDLE, inp);
         }
     }
 }
 
 pub fn local_now() -> (i32, u32, u32, u32, u32, u32) {
-    let mut st = SystemTime::default();
-    unsafe {
-        GetLocalTime(&mut st);
-    }
-    if st.year == 0 {
+    let st = unsafe { GetLocalTime() };
+    if st.wYear == 0 {
         return crate::frame::utc_now();
     }
     (
-        st.year as i32,
-        st.month as u32,
-        st.day as u32,
-        st.hour as u32,
-        st.minute as u32,
-        st.second as u32,
+        st.wYear as i32,
+        st.wMonth as u32,
+        st.wDay as u32,
+        st.wHour as u32,
+        st.wMinute as u32,
+        st.wSecond as u32,
     )
 }
 
@@ -420,7 +222,7 @@ fn vk_for(hk: &Hotkey) -> u32 {
     }
 }
 
-fn modifiers_for(hk: &Hotkey) -> u32 {
+fn modifiers_for(hk: &Hotkey) -> HOT_KEY_MODIFIERS {
     let mut m = MOD_NOREPEAT;
     if hk.ctrl {
         m |= MOD_CONTROL;
@@ -437,26 +239,21 @@ fn modifiers_for(hk: &Hotkey) -> u32 {
     m
 }
 
-fn register_class(name: &str, proc: WndProc, crosshair_cursor: bool) -> bool {
-    let class_name = leaked_wide(name);
+type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+fn register_class(name: PCWSTR, proc: WndProc, crosshair_cursor: bool) -> bool {
     unsafe {
-        // IDC_CROSS (32515) = the precision-select crosshair cursor.
         let cursor = if crosshair_cursor {
-            LoadCursorW(null_mut(), 32515usize as *const u16)
+            LoadCursorW(None, IDC_CROSS).unwrap_or_default()
         } else {
-            null_mut()
+            HCURSOR::default()
         };
-        let wc = WndClassW {
-            style: 0,
-            lpfn: proc,
-            cb_cls_extra: 0,
-            cb_wnd_extra: 0,
-            instance: GetModuleHandleW(null()),
-            icon: null_mut(),
-            cursor,
-            background: null_mut(),
-            menu_name: null(),
-            class_name: class_name.as_ptr(),
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: module_instance(),
+            hCursor: cursor,
+            lpszClassName: name,
+            ..Default::default()
         };
         if RegisterClassW(&wc) != 0 {
             return true;
@@ -465,43 +262,43 @@ fn register_class(name: &str, proc: WndProc, crosshair_cursor: bool) -> bool {
     }
 }
 
-fn notify_icon_data(hwnd: Hw, icon: Hw, tip: &str) -> NotifyIconData {
-    let mut data: NotifyIconData = unsafe { std::mem::zeroed() };
-    data.cb_size = std::mem::size_of::<NotifyIconData>() as u32;
-    data.hwnd = hwnd;
-    data.id = TRAY_ID;
-    data.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    data.callback = WM_TRAY;
-    data.icon = icon;
+fn notify_icon_data(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
+    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = TRAY_ID;
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uCallbackMessage = WM_TRAY_MSG;
+    data.hIcon = icon;
     let tw = wide(tip);
     let n = tw.len().min(127);
-    data.tip[..n].copy_from_slice(&tw[..n]);
+    data.szTip[..n].copy_from_slice(&tw[..n]);
     data
 }
 
 /// A 32x32 tray icon drawn pixel-by-pixel into a DIB section: dark rounded
 /// square, cyan ring, white centre. No resource file, no GDI+ init.
-fn make_tray_icon() -> Hw {
+fn make_tray_icon() -> HICON {
     unsafe {
-        let screen = GetDC(null_mut());
-        let info = BitmapInfoHeader {
-            size: 40,
-            width: 32,
-            height: -32, // top-down
-            planes: 1,
-            bit_count: 32,
-            compression: 0,
-            size_image: 32 * 32 * 4,
-            x_pels: 0,
-            y_pels: 0,
-            clr_used: 0,
-            clr_important: 0,
+        let screen = GetDC(None);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: 40,
+                biWidth: 32,
+                biHeight: -32, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biSizeImage: 32 * 32 * 4,
+                ..Default::default()
+            },
+            ..Default::default()
         };
-        let mut bits: *mut std::ffi::c_void = null_mut();
-        let dib = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if dib.is_null() || bits.is_null() {
-            ReleaseDC(null_mut(), screen);
-            return null_mut();
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let dib =
+            CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
+        if dib.is_invalid() || bits.is_null() {
+            ReleaseDC(None, screen);
+            return HICON::default();
         }
         let px = std::slice::from_raw_parts_mut(bits as *mut u8, 32 * 32 * 4);
         for y in 0..32i32 {
@@ -530,13 +327,19 @@ fn make_tray_icon() -> Hw {
                 px[idx + 3] = 255;
             }
         }
-        let mask = CreateBitmap(32, 32, 1, 1, null());
-        let icon_info = IconInfo { f_icon: 1, x_hotspot: 0, y_hotspot: 0, mask, color: dib };
-        let icon = CreateIconIndirect(&icon_info);
+        let mask = CreateBitmap(32, 32, 1, 1, None);
+        let icon_info = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: dib,
+        };
+        let icon = CreateIconIndirect(&icon_info).unwrap_or_default();
         // CreateIconIndirect copies the bitmaps; ours can go.
-        DeleteObject(mask);
-        DeleteObject(dib);
-        ReleaseDC(null_mut(), screen);
+        let _ = DeleteObject(mask.into());
+        let _ = DeleteObject(dib.into());
+        ReleaseDC(None, screen);
         icon
     }
 }
@@ -545,14 +348,14 @@ fn cleanup_capture(st: &mut WinState) {
     let had_capture = st.cap.is_some();
     if let Some(cap) = st.cap.take() {
         unsafe {
-            if !cap.dim_bmp.is_null() {
+            if !cap.dim_bmp.is_invalid() {
                 SelectObject(cap.dim_dc, cap.dim_prev);
-                DeleteObject(cap.dim_bmp);
-                DeleteDC(cap.dim_dc);
+                let _ = DeleteObject(cap.dim_bmp.into());
+                let _ = DeleteDC(cap.dim_dc);
             }
             SelectObject(cap.dc, cap.prev);
-            DeleteObject(cap.bmp);
-            DeleteDC(cap.dc);
+            let _ = DeleteObject(cap.bmp.into());
+            let _ = DeleteDC(cap.dc);
         }
     }
     if had_capture {
@@ -561,20 +364,20 @@ fn cleanup_capture(st: &mut WinState) {
         // its cost never delays time-to-first-frame; it keeps the
         // background working set at idle levels between screenshots.
         unsafe {
-            EmptyWorkingSet(GetCurrentProcess());
+            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
-    st.overlay = null_mut();
+    st.overlay = HWND::default();
     st.sel = None;
     st.dragging = false;
 }
 
 fn trigger_capture() {
     let st = state();
-    if !st.overlay.is_null() {
+    if !st.overlay.is_invalid() {
         unsafe {
-            SetForegroundWindow(st.overlay);
-            SetFocus(st.overlay);
+            let _ = SetForegroundWindow(st.overlay);
+            let _ = SetFocus(Some(st.overlay));
         }
         return;
     }
@@ -586,55 +389,54 @@ fn trigger_capture() {
         if vw <= 0 || vh <= 0 {
             return;
         }
-        let screen_dc = GetDC(null_mut());
-        if screen_dc.is_null() {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
             return;
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
         let bmp = CreateCompatibleBitmap(screen_dc, vw, vh);
-        ReleaseDC(null_mut(), screen_dc);
-        if mem_dc.is_null() || bmp.is_null() {
-            if !bmp.is_null() {
-                DeleteObject(bmp);
+        ReleaseDC(None, screen_dc);
+        if mem_dc.is_invalid() || bmp.is_invalid() {
+            if !bmp.is_invalid() {
+                let _ = DeleteObject(bmp.into());
             }
-            if !mem_dc.is_null() {
-                DeleteDC(mem_dc);
+            if !mem_dc.is_invalid() {
+                let _ = DeleteDC(mem_dc);
             }
             debug_log("oneshot: failed to allocate capture surface");
             return;
         }
-        let prev = SelectObject(mem_dc, bmp);
-        let screen_dc2 = GetDC(null_mut());
-        let ok = BitBlt(mem_dc, 0, 0, vw, vh, screen_dc2, vx, vy, SRCCOPY);
-        ReleaseDC(null_mut(), screen_dc2);
-        if ok == 0 {
+        let prev = SelectObject(mem_dc, bmp.into());
+        let screen_dc2 = GetDC(None);
+        let ok = BitBlt(mem_dc, 0, 0, vw, vh, Some(screen_dc2), vx, vy, SRCCOPY).is_ok();
+        ReleaseDC(None, screen_dc2);
+        if !ok {
             SelectObject(mem_dc, prev);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem_dc);
             debug_log("oneshot: screen capture failed (secure desktop?)");
             return;
         }
 
-        let overlay_class = leaked_wide("OneShot.Overlay");
-        let title = leaked_wide("oneshot");
         let overlay = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            overlay_class.as_ptr(),
-            title.as_ptr(),
+            w!("OneShot.Overlay"),
+            w!("oneshot"),
             WS_POPUP,
             vx,
             vy,
             vw,
             vh,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
-        if overlay.is_null() {
+            None,
+            None,
+            Some(module_instance()),
+            None,
+        )
+        .unwrap_or_default();
+        if overlay.is_invalid() {
             SelectObject(mem_dc, prev);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem_dc);
             debug_log("oneshot: failed to create overlay window");
             return;
         }
@@ -644,8 +446,8 @@ fn trigger_capture() {
             bmp,
             prev,
             dim_dc: mem_dc, // pristine until the dimmed copy is built below
-            dim_bmp: null_mut(),
-            dim_prev: null_mut(),
+            dim_bmp: HBITMAP::default(),
+            dim_prev: HGDIOBJ::default(),
             dim_built: false,
             width: vw,
             height: vh,
@@ -653,26 +455,37 @@ fn trigger_capture() {
         st.overlay = overlay;
         st.sel = None;
         st.dragging = false;
-        // HWND_TOPMOST == -1
-        SetWindowPos(overlay, -1isize as Hw, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
-        ShowWindow(overlay, SW_SHOW);
-        SetForegroundWindow(overlay);
-        SetFocus(overlay);
+        let _ = SetWindowPos(
+            overlay,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        );
+        let _ = ShowWindow(overlay, SW_SHOW);
+        let _ = SetForegroundWindow(overlay);
+        let _ = SetFocus(Some(overlay));
         // Paint the pristine capture NOW (UpdateWindow forces a synchronous
         // WM_PAINT): time-to-first-frame must not wait for dimming. Then
         // build the dimmed copy and repaint; the user sees the overlay
         // settle to its slightly dimmed state a beat later.
-        UpdateWindow(overlay);
+        let _ = UpdateWindow(overlay);
         let dim_bmp = CreateCompatibleBitmap(mem_dc, vw, vh);
-        if !dim_bmp.is_null() {
-            let dim_dc = CreateCompatibleDC(mem_dc);
-            if !dim_dc.is_null() {
-                let dim_prev = SelectObject(dim_dc, dim_bmp);
-                BitBlt(dim_dc, 0, 0, vw, vh, mem_dc, 0, 0, SRCCOPY);
-                // BLENDFUNCTION { BlendOp=AC_SRC_OVER(0), BlendFlags=0, SourceConstantAlpha, AlphaFormat=0 }
-                let blend: u32 = BASE_DIM_ALPHA << 16;
-                if AlphaBlend(dim_dc, 0, 0, vw, vh, st.dim_dc, 0, 0, 1, 1, blend) == 0 {
-                    debug_log(&format!("oneshot: dimming capture failed (GLE={})", GetLastError()));
+        if !dim_bmp.is_invalid() {
+            let dim_dc = CreateCompatibleDC(Some(mem_dc));
+            if !dim_dc.is_invalid() {
+                let dim_prev = SelectObject(dim_dc, dim_bmp.into());
+                let _ = BitBlt(dim_dc, 0, 0, vw, vh, Some(mem_dc), 0, 0, SRCCOPY);
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: BASE_DIM_ALPHA,
+                    AlphaFormat: 0,
+                };
+                if !AlphaBlend(dim_dc, 0, 0, vw, vh, st.dim_dc, 0, 0, 1, 1, blend).as_bool() {
+                    debug_log(&format!("oneshot: dimming capture failed (GLE={})", GetLastError().0));
                 }
                 if let Some(cap) = st.cap.as_mut() {
                     cap.dim_dc = dim_dc;
@@ -680,9 +493,9 @@ fn trigger_capture() {
                     cap.dim_prev = dim_prev;
                     cap.dim_built = true;
                 }
-                InvalidateRect(overlay, null(), 0);
+                let _ = InvalidateRect(Some(overlay), None, false);
             } else {
-                DeleteObject(dim_bmp);
+                let _ = DeleteObject(dim_bmp.into());
             }
         }
     }
@@ -709,7 +522,7 @@ fn current_rect(st: &WinState) -> Option<(i32, i32, i32, i32)> {
 /// Invalidate just the bounding union of the previous and new selection
 /// rects (inflated slightly for the wide border pen), clipped to the overlay.
 fn invalidate_selection_damage(
-    hwnd: Hw,
+    hwnd: HWND,
     old: Option<(i32, i32, i32, i32)>,
     new: Option<(i32, i32, i32, i32)>,
     width: i32,
@@ -728,7 +541,7 @@ fn invalidate_selection_damage(
     let Some((l, t, r, b)) = bounds else {
         return;
     };
-    let rect = Rect {
+    let rect = RECT {
         left: (l - 2).clamp(0, width),
         top: (t - 2).clamp(0, height),
         right: (r + 2).clamp(0, width),
@@ -736,7 +549,7 @@ fn invalidate_selection_damage(
     };
     if rect.right > rect.left && rect.bottom > rect.top {
         unsafe {
-            InvalidateRect(hwnd, &rect, 0);
+            let _ = InvalidateRect(Some(hwnd), Some(&rect), false);
         }
     }
 }
@@ -749,47 +562,44 @@ unsafe fn cropped_bitmap(
     t: i32,
     w: i32,
     h: i32,
-) -> Option<(Hdc, Hw, Hw)> {
-    let mem_dc = CreateCompatibleDC(cap.dc);
+) -> Option<(HDC, HBITMAP, HGDIOBJ)> {
+    let mem_dc = CreateCompatibleDC(Some(cap.dc));
     let bmp = CreateCompatibleBitmap(cap.dc, w, h);
-    if mem_dc.is_null() || bmp.is_null() {
-        if !bmp.is_null() {
-            DeleteObject(bmp);
+    if mem_dc.is_invalid() || bmp.is_invalid() {
+        if !bmp.is_invalid() {
+            let _ = DeleteObject(bmp.into());
         }
-        if !mem_dc.is_null() {
-            DeleteDC(mem_dc);
+        if !mem_dc.is_invalid() {
+            let _ = DeleteDC(mem_dc);
         }
         return None;
     }
-    let prev = SelectObject(mem_dc, bmp);
-    if BitBlt(mem_dc, 0, 0, w, h, cap.dc, l, t, SRCCOPY) == 0 {
+    let prev = SelectObject(mem_dc, bmp.into());
+    if BitBlt(mem_dc, 0, 0, w, h, Some(cap.dc), l, t, SRCCOPY).is_err() {
         SelectObject(mem_dc, prev);
-        DeleteObject(bmp);
-        DeleteDC(mem_dc);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
         return None;
     }
     Some((mem_dc, bmp, prev))
 }
 
-unsafe fn destroy_cropped(mem_dc: Hdc, bmp: Hw, prev: Hw) {
+unsafe fn destroy_cropped(mem_dc: HDC, bmp: HBITMAP, prev: HGDIOBJ) {
     SelectObject(mem_dc, prev);
-    DeleteObject(bmp);
-    DeleteDC(mem_dc);
+    let _ = DeleteObject(bmp.into());
+    let _ = DeleteDC(mem_dc);
 }
 
-fn dib_header(w: i32, h: i32) -> BitmapInfoHeader {
-    BitmapInfoHeader {
-        size: 40,
-        width: w,
-        height: h,
-        planes: 1,
-        bit_count: 32,
-        compression: 0,
-        size_image: (w.max(0) as usize * h.max(0) as usize * 4) as u32,
-        x_pels: 0,
-        y_pels: 0,
-        clr_used: 0,
-        clr_important: 0,
+fn dib_header(w: i32, h: i32) -> BITMAPINFOHEADER {
+    BITMAPINFOHEADER {
+        biSize: 40,
+        biWidth: w,
+        biHeight: h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: 0,
+        biSizeImage: (w.max(0) as usize * h.max(0) as usize * 4) as u32,
+        ..Default::default()
     }
 }
 
@@ -809,37 +619,51 @@ fn copy_to_clipboard(st: &WinState, l: i32, t: i32, r: i32, b: i32) -> bool {
             Some(v) => v,
             None => return false,
         };
-        let mut info = dib_header(w, h); // positive height => bottom-up rows
+        let mut info = BITMAPINFO {
+            bmiHeader: dib_header(w, h), // positive height => bottom-up rows
+            ..Default::default()
+        };
         let total = 40usize + (w as usize) * (h as usize) * 4;
-        let hg = GlobalAlloc(GMEM_MOVEABLE, total);
-        if hg.is_null() {
-            destroy_cropped(mem_dc, bmp, prev);
-            return false;
-        }
+        let hg = match GlobalAlloc(GMEM_MOVEABLE, total) {
+            Ok(h) => h,
+            Err(_) => {
+                destroy_cropped(mem_dc, bmp, prev);
+                return false;
+            }
+        };
         let locked = GlobalLock(hg) as *mut u8;
         if locked.is_null() {
-            GlobalFree(hg);
+            let _ = GlobalFree(Some(hg));
             destroy_cropped(mem_dc, bmp, prev);
             return false;
         }
-        let lines = GetDIBits(mem_dc, bmp, 0, h as u32, locked.add(40) as *mut std::ffi::c_void, &mut info, DIB_RGB_COLORS);
+        let lines = GetDIBits(
+            mem_dc,
+            bmp,
+            0,
+            h as u32,
+            Some(locked.add(40) as *mut c_void),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
         // Write the header after the call too, in case GetDIBits filled fields.
-        std::ptr::write(locked as *mut BitmapInfoHeader, dib_header(w, h));
-        GlobalUnlock(hg);
+        std::ptr::write(locked as *mut BITMAPINFOHEADER, dib_header(w, h));
+        let _ = GlobalUnlock(hg);
         destroy_cropped(mem_dc, bmp, prev);
         if lines == 0 {
-            GlobalFree(hg);
+            let _ = GlobalFree(Some(hg));
             return false;
         }
-        if OpenClipboard(st.tray) == 0 {
-            GlobalFree(hg);
+        if OpenClipboard(Some(st.tray)).is_err() {
+            let _ = GlobalFree(Some(hg));
             return false;
         }
-        EmptyClipboard();
-        let set = SetClipboardData(CF_DIB, hg);
-        CloseClipboard();
-        if set.is_null() {
-            GlobalFree(hg);
+        let _ = EmptyClipboard();
+        let handoff = HANDLE(hg.0);
+        let set = SetClipboardData(CF_DIB.0 as u32, Some(handoff));
+        let _ = CloseClipboard();
+        if set.is_err() {
+            let _ = GlobalFree(Some(hg));
             return false;
         }
         true
@@ -855,9 +679,20 @@ fn extract_frame(st: &WinState, l: i32, t: i32, r: i32, b: i32) -> Option<Frame>
     let cap = st.cap.as_ref()?;
     unsafe {
         let (mem_dc, bmp, prev) = cropped_bitmap(cap, l, t, w, h)?;
-        let mut info = dib_header(w, h);
+        let mut info = BITMAPINFO {
+            bmiHeader: dib_header(w, h),
+            ..Default::default()
+        };
         let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-        let lines = GetDIBits(mem_dc, bmp, 0, h as u32, buf.as_mut_ptr() as *mut std::ffi::c_void, &mut info, DIB_RGB_COLORS);
+        let lines = GetDIBits(
+            mem_dc,
+            bmp,
+            0,
+            h as u32,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
         destroy_cropped(mem_dc, bmp, prev);
         if lines == 0 {
             return None;
@@ -875,7 +710,7 @@ fn confirm_copy() {
     if copy_to_clipboard(st, l, t, r, b) {
         let overlay = st.overlay;
         unsafe {
-            DestroyWindow(overlay);
+            let _ = DestroyWindow(overlay);
         }
     } else {
         debug_log("oneshot: clipboard copy failed");
@@ -904,7 +739,7 @@ fn confirm_save() {
     // Close first: the user sees the overlay vanish instantly; the PNG
     // write (milliseconds) happens with the overlay already gone.
     unsafe {
-        DestroyWindow(overlay);
+        let _ = DestroyWindow(overlay);
     }
     if let Err(e) = frame.save_png(&path) {
         debug_log(&format!("oneshot: failed to save {}: {e}", path.display()));
@@ -914,9 +749,9 @@ fn confirm_save() {
 fn cancel_overlay() {
     let st = state();
     let overlay = st.overlay;
-    if !overlay.is_null() {
+    if !overlay.is_invalid() {
         unsafe {
-            DestroyWindow(overlay);
+            let _ = DestroyWindow(overlay);
         }
     }
 }
@@ -924,44 +759,44 @@ fn cancel_overlay() {
 /// Alpha (0-255) of the black wash applied to the dimmed copy:
 /// 70/255 ≈ 27% black, i.e. the overlay sits at ~73% brightness. The
 /// selection region is repainted undimmed from the pristine capture.
-const BASE_DIM_ALPHA: u32 = 70;
+const BASE_DIM_ALPHA: u8 = 70;
 
-unsafe fn draw_border(dc: Hdc, l: i32, t: i32, r: i32, b: i32) {
-    let hollow = GetStockObject(NULL_BRUSH as i32);
-    let black_pen = CreatePen(0, 3, 0x000000);
-    let white_pen = CreatePen(0, 1, 0xFFFFFF);
-    let prev_pen = SelectObject(dc, black_pen);
+unsafe fn draw_border(dc: HDC, l: i32, t: i32, r: i32, b: i32) {
+    let hollow = GetStockObject(NULL_BRUSH);
+    let black_pen = CreatePen(PS_SOLID, 3, COLORREF(0x000000));
+    let white_pen = CreatePen(PS_SOLID, 1, COLORREF(0xFFFFFF));
+    let prev_pen = SelectObject(dc, black_pen.into());
     let prev_brush = SelectObject(dc, hollow);
-    Rectangle(dc, l, t, r, b);
-    SelectObject(dc, white_pen);
-    Rectangle(dc, l + 2, t + 2, r - 2, b - 2);
+    let _ = Rectangle(dc, l, t, r, b);
+    SelectObject(dc, white_pen.into());
+    let _ = Rectangle(dc, l + 2, t + 2, r - 2, b - 2);
     SelectObject(dc, prev_pen);
     SelectObject(dc, prev_brush);
-    DeleteObject(black_pen);
-    DeleteObject(white_pen);
+    let _ = DeleteObject(black_pen.into());
+    let _ = DeleteObject(white_pen.into());
 }
 
-fn paint_overlay(hwnd: Hw) {
+fn paint_overlay(hwnd: HWND) {
     let st = state();
     let cap = match st.cap.as_ref() {
         Some(c) => c,
         None => return,
     };
     unsafe {
-        let mut ps: PaintStruct = std::mem::zeroed();
+        let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
-        if dc.is_null() {
+        if dc.is_invalid() {
             return;
         }
         // rcPaint is the bounding box of the invalidated area. With partial
         // invalidation during a drag this is just the changed selection area,
         // not the whole desktop. The DC's clip is the exact update region.
-        let pl = ps.paint_rect.left;
-        let pt = ps.paint_rect.top;
-        let pr = ps.paint_rect.right;
-        let pb = ps.paint_rect.bottom;
+        let pl = ps.rcPaint.left;
+        let pt = ps.rcPaint.top;
+        let pr = ps.rcPaint.right;
+        let pb = ps.rcPaint.bottom;
         if pr <= pl || pb <= pt {
-            EndPaint(hwnd, &ps);
+            let _ = EndPaint(hwnd, &ps);
             return;
         }
         let rect = if st.dragging {
@@ -983,43 +818,49 @@ fn paint_overlay(hwnd: Hw) {
         // briefly dimmed during a resize (that intermediate state flickers).
         let saved = if let Some((l, t, r, b)) = rect {
             let s = SaveDC(dc);
-            if s != 0 && ExcludeClipRect(dc, l, t, r, b) != 0 {
+            if s != 0 && ExcludeClipRect(dc, l, t, r, b).0 != 0 {
                 s
             } else {
                 if s != 0 {
-                    RestoreDC(dc, s);
+                    let _ = RestoreDC(dc, s);
                 }
                 0
             }
         } else {
             0
         };
-        BitBlt(dc, pl, pt, pr - pl, pb - pt, base_dc, pl, pt, SRCCOPY);
+        let _ = BitBlt(dc, pl, pt, pr - pl, pb - pt, Some(base_dc), pl, pt, SRCCOPY);
         if saved != 0 {
-            RestoreDC(dc, saved);
+            let _ = RestoreDC(dc, saved);
         }
         if let Some((l, t, r, b)) = rect {
             // Restore the selection region to full brightness from the
             // pristine capture surface, then draw its border on top.
-            BitBlt(dc, l, t, r - l, b - t, cap.dc, l, t, SRCCOPY);
+            let _ = BitBlt(dc, l, t, r - l, b - t, Some(cap.dc), l, t, SRCCOPY);
             draw_border(dc, l, t, r, b);
         }
-        EndPaint(hwnd, &ps);
+        let _ = EndPaint(hwnd, &ps);
     }
 }
 
-fn point_from_lparam(lp: isize) -> (i32, i32) {
+fn point_from_lparam(lp: LPARAM) -> (i32, i32) {
+    let lp = lp.0;
     let x = (lp & 0xFFFF) as u16 as i16 as i32;
     let y = ((lp >> 16) & 0xFFFF) as u16 as i16 as i32;
     (x, y)
 }
 
-extern "system" fn overlay_proc(hwnd: Hw, msg: u32, wp: usize, lp: isize) -> isize {
+unsafe extern "system" fn overlay_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
     match msg {
-        WM_ERASEBKGND => 1, // we paint everything; erasing only flickers
+        WM_ERASEBKGND => LRESULT(1), // we paint everything; erasing only flickers
         WM_PAINT => {
             paint_overlay(hwnd);
-            0
+            LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             let st = state();
@@ -1028,28 +869,24 @@ extern "system" fn overlay_proc(hwnd: Hw, msg: u32, wp: usize, lp: isize) -> isi
             st.drag_start = (x, y);
             st.drag_cur = (x, y);
             st.sel = None;
-            unsafe {
-                SetCapture(hwnd);
-            }
-            unsafe {
-                InvalidateRect(hwnd, null(), 0);
-            }
-            0
+            SetCapture(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
         }
         WM_MOUSEMOVE => {
             let st = state();
             if st.dragging {
                 let (x, y) = point_from_lparam(lp);
                 if (x, y) != st.drag_cur {
-                    let old = current_rect(&st);
+                    let old = current_rect(st);
                     st.drag_cur = (x, y);
-                    let new = current_rect(&st);
+                    let new = current_rect(st);
                     if let Some(cap) = st.cap.as_ref() {
                         invalidate_selection_damage(hwnd, old, new, cap.width, cap.height);
                     }
                 }
             }
-            0
+            LRESULT(0)
         }
         WM_LBUTTONUP => {
             let st = state();
@@ -1057,9 +894,7 @@ extern "system" fn overlay_proc(hwnd: Hw, msg: u32, wp: usize, lp: isize) -> isi
                 let (x, y) = point_from_lparam(lp);
                 st.drag_cur = (x, y);
                 st.dragging = false;
-                unsafe {
-                    ReleaseCapture();
-                }
+                let _ = ReleaseCapture();
                 let (x0, y0) = st.drag_start;
                 let rect = (
                     x0.min(x).max(0),
@@ -1081,126 +916,127 @@ extern "system" fn overlay_proc(hwnd: Hw, msg: u32, wp: usize, lp: isize) -> isi
                 } else {
                     st.sel = None;
                 }
-                unsafe {
-                    InvalidateRect(hwnd, null(), 0);
-                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
-            0
+            LRESULT(0)
         }
         WM_RBUTTONUP => {
             let st = state();
             if st.sel.is_some() || st.dragging {
                 st.sel = None;
                 st.dragging = false;
-                unsafe {
-                    ReleaseCapture();
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                0
+                let _ = ReleaseCapture();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
             } else {
                 cancel_overlay();
-                0
+                LRESULT(0)
             }
         }
         WM_KEYDOWN => {
-            let vk = wp as u32;
-            let ctrl_down = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
-            match vk {
-                VK_ESCAPE => cancel_overlay(),
-                VK_RETURN => confirm_copy(),
-                0x43 if ctrl_down => confirm_copy(), // 'C'
-                0x53 if ctrl_down => confirm_save(), // 'S'
-                _ => {}
+            let vk = wp.0 as u32;
+            let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            if vk == VK_ESCAPE.0 as u32 {
+                cancel_overlay();
+            } else if vk == VK_RETURN.0 as u32 {
+                confirm_copy();
+            } else if vk == 0x43 && ctrl_down {
+                confirm_copy(); // 'C'
+            } else if vk == 0x53 && ctrl_down {
+                confirm_save(); // 'S'
             }
-            0
+            LRESULT(0)
         }
         WM_CLOSE => {
-            unsafe {
-                DestroyWindow(hwnd);
-            }
-            0
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
         }
         WM_DESTROY => {
             // Overlay destruction only tears down the capture surface.
             // The tray/messageloop keeps running.
             let st = state();
             cleanup_capture(st);
-            0
+            LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
-fn show_tray_menu(hwnd: Hw) {
+fn show_tray_menu(hwnd: HWND) {
     unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
+        let Ok(menu) = CreatePopupMenu() else {
             return;
-        }
-        let take = wide("Take screenshot");
-        let quit = wide("Quit");
-        AppendMenuW(menu, MF_STRING, ID_TAKE, take.as_ptr());
-        AppendMenuW(menu, MF_STRING, ID_QUIT, quit.as_ptr());
-        let mut pt = Point { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
-        DestroyMenu(menu);
-        match cmd as usize {
+        };
+        let _ = AppendMenuW(menu, MF_STRING, ID_TAKE, w!("Take screenshot"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = DestroyMenu(menu);
+        match cmd {
             ID_TAKE => trigger_capture(),
             ID_QUIT => {
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             _ => {}
         }
     }
 }
 
-extern "system" fn tray_proc(hwnd: Hw, msg: u32, wp: usize, lp: isize) -> isize {
+unsafe extern "system" fn tray_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
     match msg {
         WM_HOTKEY => {
             trigger_capture();
-            0
+            LRESULT(0)
         }
-        WM_TRAY => {
-            match lp as u32 {
+        WM_TRAY_MSG => {
+            match lp.0 as u32 {
                 WM_LBUTTONDBLCLK => trigger_capture(),
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
                 _ => {}
             }
-            0
+            LRESULT(0)
         }
         WM_COMMAND => {
-            match wp & 0xFFFF {
+            match wp.0 & 0xFFFF {
                 ID_TAKE => trigger_capture(),
                 ID_QUIT => {
-                    unsafe {
-                        DestroyWindow(hwnd);
-                    }
+                    let _ = DestroyWindow(hwnd);
                 }
                 _ => {}
             }
-            0
+            LRESULT(0)
         }
         WM_CLOSE => {
-            unsafe {
-                DestroyWindow(hwnd);
-            }
-            0
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
         }
         WM_DESTROY => {
             let st = state();
-            let mut data = notify_icon_data(hwnd, st.icon, "oneshot");
-            unsafe {
-                Shell_NotifyIconW(NIM_DELETE, &mut data);
-                for id in &st.hotkey_ids {
-                    UnregisterHotKey(hwnd, *id);
-                }
-                PostQuitMessage(0);
+            let data = notify_icon_data(hwnd, st.icon, "oneshot");
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            for id in &st.hotkey_ids {
+                let _ = UnregisterHotKey(Some(hwnd), *id);
             }
-            0
+            PostQuitMessage(0);
+            LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
@@ -1208,25 +1044,25 @@ pub fn run(cfg: Config) -> i32 {
     // Best-effort console for log lines when launched from a terminal.
     // Never allocate one: the tray daemon must stay windowless.
     unsafe {
-        AttachConsole(ATTACH_PARENT_PROCESS);
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
 
     // Single instance: a second daemon would fight over the same hotkeys.
     unsafe {
-        let mutex_name = leaked_wide("OneShotSingleton");
-        let _mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
-        if _mutex.is_null() {
+        let Ok(_mutex) = CreateMutexW(None, false, w!("OneShotSingleton")) else {
             debug_log("oneshot: CreateMutex failed");
             return 1;
-        }
+        };
+        // Deliberately leaked: the mutex must live as long as the process.
         if GetLastError() == ERROR_ALREADY_EXISTS {
             debug_log("oneshot: already running");
             return 0;
         }
-        // Deliberately leaked: the mutex must live as long as the process.
     }
 
-    if !register_class("OneShot.Tray", tray_proc, false) || !register_class("OneShot.Overlay", overlay_proc, true) {
+    if !register_class(w!("OneShot.Tray"), tray_proc, false)
+        || !register_class(w!("OneShot.Overlay"), overlay_proc, true)
+    {
         debug_log("oneshot: window class registration failed");
         return 1;
     }
@@ -1235,45 +1071,48 @@ pub fn run(cfg: Config) -> i32 {
 
     // Persistent dimming DC (1x1 black), created once.
     let (dim_dc, dim_bmp, dim_prev) = unsafe {
-        let screen = GetDC(null_mut());
-        let dc = CreateCompatibleDC(screen);
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
         let bmp = CreateCompatibleBitmap(screen, 1, 1);
-        let prev = if !dc.is_null() && !bmp.is_null() {
-            let p = SelectObject(dc, bmp);
-            let brush = CreateSolidBrush(0x000000);
-            FillRect(dc, &Rect { left: 0, top: 0, right: 1, bottom: 1 }, brush);
-            DeleteObject(brush);
+        let prev = if !dc.is_invalid() && !bmp.is_invalid() {
+            let p = SelectObject(dc, bmp.into());
+            let brush = CreateSolidBrush(COLORREF(0x000000));
+            FillRect(
+                dc,
+                &RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1,
+                    bottom: 1,
+                },
+                brush,
+            );
+            let _ = DeleteObject(brush.into());
             p
         } else {
-            null_mut()
+            HGDIOBJ::default()
         };
-        ReleaseDC(null_mut(), screen);
+        ReleaseDC(None, screen);
         (dc, bmp, prev)
     };
 
-    let device_id_icon = unsafe { LoadIconW(null_mut(), 32512usize as *const u16) };
-    let _ = device_id_icon; // fallback only; our drawn icon is preferred
-
     unsafe {
-        let tray_class = leaked_wide("OneShot.Tray");
-        let tray_name = leaked_wide("oneshot");
-        let instance = GetModuleHandleW(null());
-        // HWND_MESSAGE == -3: no visible window, no taskbar entry.
         let tray = CreateWindowExW(
-            0,
-            tray_class.as_ptr(),
-            tray_name.as_ptr(),
-            0,
-            0,
-            0,
+            WINDOW_EX_STYLE(0),
+            w!("OneShot.Tray"),
+            w!("oneshot"),
+            WINDOW_STYLE(0),
             0,
             0,
-            -3isize as Hw,
-            null_mut(),
-            instance,
-            null(),
-        );
-        if tray.is_null() {
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(module_instance()),
+            None,
+        )
+        .unwrap_or_default();
+        if tray.is_invalid() {
             debug_log("oneshot: failed to create tray window");
             return 1;
         }
@@ -1284,7 +1123,7 @@ pub fn run(cfg: Config) -> i32 {
             let s = std::ptr::addr_of_mut!(STATE);
             *s = Some(Box::new(WinState {
                 tray,
-                overlay: null_mut(),
+                overlay: HWND::default(),
                 icon,
                 cfg,
                 save_dir,
@@ -1300,8 +1139,8 @@ pub fn run(cfg: Config) -> i32 {
 
         // Tray icon.
         {
-            let mut data = notify_icon_data(tray, icon, "oneshot — PrintScreen / Ctrl+Alt+Shift+S");
-            if Shell_NotifyIconW(NIM_ADD, &mut data) == 0 {
+            let data = notify_icon_data(tray, icon, "oneshot — PrintScreen / Ctrl+Alt+Shift+S");
+            if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
                 debug_log("oneshot: Shell_NotifyIcon failed (tray unavailable?)");
             }
         }
@@ -1312,7 +1151,7 @@ pub fn run(cfg: Config) -> i32 {
         let specified = state().cfg.key_specified;
         for (i, hk) in hotkeys.iter().enumerate() {
             let id = (i + 1) as i32;
-            if RegisterHotKey(tray, id, modifiers_for(hk), vk_for(hk)) != 0 {
+            if RegisterHotKey(Some(tray), id, modifiers_for(hk), vk_for(hk)).is_ok() {
                 registered.push(id);
             } else {
                 debug_log(&format!("oneshot: could not register hotkey #{id} (already in use?)"));
@@ -1320,43 +1159,43 @@ pub fn run(cfg: Config) -> i32 {
         }
         if registered.is_empty() {
             debug_log("oneshot: no hotkey could be registered; exiting");
-            let mut data = notify_icon_data(tray, icon, "oneshot");
-            Shell_NotifyIconW(NIM_DELETE, &mut data);
-            DestroyWindow(tray);
+            let data = notify_icon_data(tray, icon, "oneshot");
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            let _ = DestroyWindow(tray);
             return 1;
         }
         if specified && registered.len() != hotkeys.len() {
             debug_log("oneshot: requested hotkey unavailable; exiting");
-            let mut data = notify_icon_data(tray, icon, "oneshot");
-            Shell_NotifyIconW(NIM_DELETE, &mut data);
-            DestroyWindow(tray);
+            let data = notify_icon_data(tray, icon, "oneshot");
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            let _ = DestroyWindow(tray);
             return 1;
         }
         state().hotkey_ids = registered;
 
         // Message loop. Blocks in the kernel when idle: 0% CPU, and the
         // only pages touched are the ones the message queue itself needs.
-        let mut msg: Msg = std::mem::zeroed();
+        let mut msg: MSG = std::mem::zeroed();
         loop {
-            let r = GetMessageW(&mut msg, null_mut(), 0, 0);
-            if r <= 0 {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if r.0 <= 0 {
                 break;
             }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
         }
 
         // Loop exited (WM_QUIT via tray destroy, or a GetMessage error).
         // Cleanup in WM_DESTROY already handled tray icon + hotkeys.
         let st = state();
         cleanup_capture(st);
-        if !dim_dc.is_null() {
+        if !dim_dc.is_invalid() {
             SelectObject(dim_dc, dim_prev);
-            DeleteObject(dim_bmp);
-            DeleteDC(dim_dc);
+            let _ = DeleteObject(dim_bmp.into());
+            let _ = DeleteDC(dim_dc);
         }
-        if !icon.is_null() {
-            DestroyIcon(icon);
+        if !icon.is_invalid() {
+            let _ = DestroyIcon(icon);
         }
         0
     }

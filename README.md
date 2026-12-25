@@ -39,8 +39,9 @@ development machine (Windows, 5760×1080 virtual screen, release build):
 
 How:
 
-- **No GUI framework, no async runtime, no threads.** Raw Win32 FFI on
-  Windows, raw libxcb FFI on Linux. Everything the hot path needs (window
+- **No GUI framework, no async runtime, no threads.** Official Win32
+  bindings via the `windows` crate on Windows (feature-gated to only the
+  APIs used), raw libxcb FFI on Linux. Everything the hot path needs (window
   classes, tray icon, atoms, keycode map) is created once at startup.
 - **Capture never touches client RAM on the display path.**
   Windows: `BitBlt` screen → GDI bitmap → overlay paints from that bitmap.
