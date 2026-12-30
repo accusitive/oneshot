@@ -72,6 +72,8 @@ Options:
   --save-dir <dir>   Directory for Ctrl+S saves
                      (default: ~/Pictures/Screenshots)
   --daemonize        Linux: fork into the background (Windows: resident tray app)
+  --check-update     Check GitHub for a newer release, print the result, exit
+                     (Windows only; the tray app also checks once a day)
   -h, --help         Show this help
   -V, --version      Show version
 
@@ -86,6 +88,7 @@ pub enum ParseResult {
     Run(Config),
     Help,
     Version,
+    CheckUpdate,
     Error(String),
 }
 
@@ -111,6 +114,7 @@ pub fn parse_args<I: Iterator<Item = String>>(args: I) -> ParseResult {
                 None => return ParseResult::Error("--save-dir requires a value\n\n".to_string() + USAGE),
             },
             "--daemonize" => cfg.daemonize = true,
+            "--check-update" => return ParseResult::CheckUpdate,
             other => {
                 // Support --key=spec / --save-dir=dir forms too.
                 if let Some(spec) = other.strip_prefix("--key=") {

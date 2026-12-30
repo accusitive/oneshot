@@ -4,6 +4,7 @@ mod config;
 mod frame;
 mod platform;
 mod png;
+mod update;
 
 fn main() {
     let code = real_main();
@@ -26,6 +27,10 @@ fn real_main() -> i32 {
             platform::attach_parent_console();
             eprint!("{msg}");
             2
+        }
+        config::ParseResult::CheckUpdate => {
+            platform::attach_parent_console();
+            update::cli_check()
         }
         config::ParseResult::Run(cfg) => platform::run(cfg),
     }

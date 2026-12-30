@@ -18,6 +18,28 @@ its menu to screenshot/quit). On Linux it runs as a background daemon.
 **Default hotkeys:** `PrintScreen` and `Ctrl+Alt+Shift+S`.
 Override with `--key`, e.g. `--key super+shift+s`.
 
+## Install (Windows)
+
+Download `oneshot-setup.exe` from the
+[latest release](https://github.com/accusitive/oneshot/releases/latest)
+and run it. It's a per-user install (no administrator rights, no
+services): it puts `oneshot.exe` in `%LOCALAPPDATA%\Programs\oneshot`,
+adds Start Menu shortcuts, and by default starts oneshot at every login.
+Uninstall from **Settings → Apps** or the Start Menu shortcut (your
+screenshots in `Pictures\Screenshots` are kept).
+
+`oneshot.exe` from the same release page is a portable build — run it
+from anywhere without installing. The installer is currently unsigned,
+so SmartScreen may warn: **More info → Run anyway**.
+
+**Updates:** the tray app checks GitHub Releases once a day (and whenever
+you choose *Check for updates* in the tray menu, or run
+`oneshot --check-update`). When a newer release exists it adds an
+*Update oneshot to v…* tray-menu item and shows a balloon; clicking the
+tray icon (or the menu item) downloads the installer, verifies its
+SHA-256 against the release manifest, and installs it — oneshot closes
+and restarts as part of the upgrade.
+
 ```sh
 oneshot [--key <spec>] [--save-dir <dir>] [--daemonize]
 ```
@@ -91,8 +113,33 @@ Or just launch `oneshot --daemonize` from your autostart/`exec` line.
 
 ### Windows
 
-Run `oneshot.exe`; it appears in the tray. For autostart, put a shortcut in
-`shell:startup`.
+For end users, the installer above. From source, the same build plus
+[Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install
+JRSoftware.InnoSetup`) produces `target\installer\oneshot-setup.exe`:
+
+```powershell
+.\installer\build.ps1            # cargo build --release + installer
+.\installer\build.ps1 -SkipCargoBuild
+```
+
+Every push runs CI (`.github/workflows/ci.yml`): tests, release build,
+installer compile, and the setup/portable exes as a workflow artifact.
+
+Or just run `target\release\oneshot.exe`; it appears in the tray. For
+autostart without the installer, put a shortcut in `shell:startup`.
+
+### Releasing
+
+Bump `version` in `Cargo.toml`, commit, then tag and push the tag:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+`.github/workflows/release.yml` fails if the tag doesn't match
+`Cargo.toml`, then publishes a GitHub release with `oneshot-setup.exe`,
+the portable `oneshot.exe`, `SHA256SUMS.txt`, and `latest.json` (the
+manifest the in-app updater polls — its `sha256` is the installer's).
 
 ## Limitations / roadmap
 

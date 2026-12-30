@@ -1,6 +1,6 @@
 [package]
 name = "oneshot"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Extremely lightweight screenshot daemon: global hotkey -> fullscreen crop overlay -> clipboard or PNG"
 license = "MIT"
@@ -14,6 +14,7 @@ png = "0.17.16"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
@@ -29,6 +30,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+# Embeds installer/oneshot.ico + version info into oneshot.exe (build-time only).
+winres = "0.1"
 
 # Platform APIs still go straight to OS libraries that are already loaded
 # (user32/gdi32 on Windows, libxcb on Linux), keeping binary size and idle

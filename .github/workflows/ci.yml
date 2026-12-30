@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows (test + installer)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Clippy (informational)
+        run: cargo clippy --all-targets
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install -y --no-progress innosetup
+
+      - name: Build exe + installer
+        shell: pwsh
+        run: .\installer\build.ps1
+
+      - name: Smoke test (exit codes; GUI app has no console here)
+        shell: pwsh
+        run: |
+          & .\target\release\oneshot.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "--version failed" }
+          & .\target\release\oneshot.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "--help failed" }
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oneshot-windows-${{ github.sha }}
+          path: |
+            target/installer/oneshot-setup.exe
+            target/release/oneshot.exe
+          if-no-files-found: error

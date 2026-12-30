@@ -1,0 +1,86 @@
+name: Release
+
+# Push a tag matching Cargo.toml's version (e.g. v0.2.0) to publish:
+#   git tag v0.2.0 && git push origin v0.2.0
+# Assets: oneshot-setup.exe (installer), oneshot.exe (portable),
+# SHA256SUMS.txt and latest.json (what the in-app updater polls).
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Windows release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          }
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install -y --no-progress innosetup
+
+      - name: Build exe + installer
+        shell: pwsh
+        run: .\installer\build.ps1
+
+      - name: Checksums + update manifest
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $setupHash = (Get-FileHash .\target\installer\oneshot-setup.exe -Algorithm SHA256).Hash.ToLower()
+          $exeHash = (Get-FileHash .\target\release\oneshot.exe -Algorithm SHA256).Hash.ToLower()
+          @("$setupHash  oneshot-setup.exe", "$exeHash  oneshot.exe") |
+            Set-Content -Encoding ascii .\target\installer\SHA256SUMS.txt
+          [ordered]@{
+            version = $version
+            url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/oneshot-setup.exe"
+            sha256 = $setupHash
+          } | ConvertTo-Json | Set-Content -Encoding ascii .\target\installer\latest.json
+          Get-Content .\target\installer\latest.json
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/installer/oneshot-setup.exe
+            target/release/oneshot.exe
+            target/installer/SHA256SUMS.txt
+            target/installer/latest.json
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body: |
+            ## Install
+
+            Download `oneshot-setup.exe` and run it (per-user install, no
+            administrator rights needed), or take `oneshot.exe` as a portable
+            build — no installation; run it from anywhere. Verify downloads
+            against SHA256SUMS.txt if you like.
+
+            > The installer is currently unsigned, so Windows SmartScreen may
+            > show a warning — choose **More info → Run anyway** if you trust
+            > this download.
+
+            Uninstall from Settings → Apps (or the Start Menu shortcut).
+            Screenshots in Pictures\Screenshots are kept.

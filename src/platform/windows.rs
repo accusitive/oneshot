@@ -52,7 +52,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -74,6 +75,8 @@ const WM_USER: u32 = 0x0400;
 const WM_TRAY_MSG: u32 = WM_USER + 100;
 const ID_TAKE: usize = 1001;
 const ID_QUIT: usize = 1002;
+const ID_INSTALL_UPDATE: usize = 1003;
+const ID_CHECK_UPDATE: usize = 1004;
 const TRAY_ID: u32 = 1;
 
 struct Capture {
@@ -108,6 +111,8 @@ struct WinState {
     // Persistent 1x1 black bitmap DC used for AlphaBlend dimming.
     dim_dc: HDC,
     hotkey_ids: Vec<i32>,
+    /// A downloaded-manifest update waiting for the user to install it.
+    update: Option<crate::update::UpdateInfo>,
 }
 
 static mut STATE: Option<Box<WinState>> = None;
@@ -962,12 +967,42 @@ unsafe extern "system" fn overlay_proc(
     }
 }
 
+/// Show a balloon tip on the existing tray icon.
+fn balloon(st: &WinState, title: &str, text: &str) {
+    unsafe {
+        let mut data = notify_icon_data(st.tray, st.icon, "oneshot");
+        data.uFlags |= NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        let t = wide(title);
+        data.szInfoTitle[..t.len().min(63)].copy_from_slice(&t[..t.len().min(63)]);
+        let x = wide(text);
+        data.szInfo[..x.len().min(255)].copy_from_slice(&x[..x.len().min(255)]);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+}
+
+/// Kick off downloading+installing the pending update, if there is one.
+fn start_update_install() {
+    let st = state();
+    let Some(info) = st.update.take() else { return };
+    let addr = st.tray.0 as usize;
+    crate::update::spawn_download(info, addr);
+}
+
 fn show_tray_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
         let _ = AppendMenuW(menu, MF_STRING, ID_TAKE, w!("Take screenshot"));
+        let update_label = state()
+            .update
+            .as_ref()
+            .map(|i| wide(&format!("Update oneshot to v{}\u{2026}", i.version_str)));
+        if let Some(label) = &update_label {
+            let _ = AppendMenuW(menu, MF_STRING, ID_INSTALL_UPDATE, PCWSTR(label.as_ptr()));
+        }
+        let _ = AppendMenuW(menu, MF_STRING, ID_CHECK_UPDATE, w!("Check for updates"));
         let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -985,6 +1020,8 @@ fn show_tray_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         match cmd {
             ID_TAKE => trigger_capture(),
+            ID_INSTALL_UPDATE => start_update_install(),
+            ID_CHECK_UPDATE => crate::update::spawn_check(hwnd.0 as usize, true),
             ID_QUIT => {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
@@ -1007,6 +1044,14 @@ unsafe extern "system" fn tray_proc(
         WM_TRAY_MSG => {
             match lp.0 as u32 {
                 WM_LBUTTONDBLCLK => trigger_capture(),
+                // A single click installs a pending update (the balloon
+                // that announced it tells the user to click the icon);
+                // with no update pending a single click does nothing.
+                WM_LBUTTONUP => {
+                    if state().update.is_some() {
+                        start_update_install();
+                    }
+                }
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
                 _ => {}
             }
@@ -1015,11 +1060,58 @@ unsafe extern "system" fn tray_proc(
         WM_COMMAND => {
             match wp.0 & 0xFFFF {
                 ID_TAKE => trigger_capture(),
+                ID_INSTALL_UPDATE => start_update_install(),
+                ID_CHECK_UPDATE => crate::update::spawn_check(hwnd.0 as usize, true),
                 ID_QUIT => {
                     let _ = DestroyWindow(hwnd);
                 }
                 _ => {}
             }
+            LRESULT(0)
+        }
+        // Worker-thread outcomes (see update.rs). WPARAM=1 means the user
+        // asked explicitly, so report even "nothing new"; background
+        // checks stay silent unless an update is available.
+        crate::update::WM_ONESHOT_UPDATE_AVAILABLE => {
+            if let Some(info) = crate::update::take_pending() {
+                let version = info.version_str.clone();
+                state().update = Some(info);
+                balloon(
+                    state(),
+                    "oneshot update available",
+                    &format!("oneshot {version} is available. Click the tray icon to install it."),
+                );
+            }
+            LRESULT(0)
+        }
+        crate::update::WM_ONESHOT_UPDATE_NONE => {
+            if wp.0 == 1 {
+                balloon(
+                    state(),
+                    "oneshot",
+                    &format!("oneshot {} is up to date.", env!("CARGO_PKG_VERSION")),
+                );
+            }
+            LRESULT(0)
+        }
+        crate::update::WM_ONESHOT_UPDATE_ERROR => {
+            if wp.0 == 1 {
+                let detail = crate::update::take_status().unwrap_or_else(|| "network error".to_string());
+                balloon(state(), "Update check failed", &detail);
+            }
+            LRESULT(0)
+        }
+        crate::update::WM_ONESHOT_DOWNLOAD_STARTED => {
+            balloon(
+                state(),
+                "Updating oneshot",
+                "Downloading the installer; oneshot will close and the installer will restart it.",
+            );
+            LRESULT(0)
+        }
+        crate::update::WM_ONESHOT_DOWNLOAD_FAILED => {
+            let detail = crate::update::take_status().unwrap_or_else(|| "download failed".to_string());
+            balloon(state(), "Update failed", &detail);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1134,6 +1226,7 @@ pub fn run(cfg: Config) -> i32 {
                 drag_cur: (0, 0),
                 dim_dc,
                 hotkey_ids: Vec::new(),
+                update: None,
             }));
         }
 
@@ -1172,6 +1265,10 @@ pub fn run(cfg: Config) -> i32 {
             return 1;
         }
         state().hotkey_ids = registered;
+
+        // Daily background update check (throttled inside update.rs; only
+        // ever surfaces as a balloon/menu item when a release is newer).
+        crate::update::spawn_check(tray.0 as usize, false);
 
         // Message loop. Blocks in the kernel when idle: 0% CPU, and the
         // only pages touched are the ones the message queue itself needs.
