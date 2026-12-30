@@ -40,10 +40,12 @@ jobs:
       - name: Smoke test (exit codes; GUI app has no console here)
         shell: pwsh
         run: |
-          & .\target\release\oneshot.exe --version
-          if ($LASTEXITCODE -ne 0) { throw "--version failed" }
-          & .\target\release\oneshot.exe --help
-          if ($LASTEXITCODE -ne 0) { throw "--help failed" }
+          # Start-Process, not &: PowerShell does not capture an exit
+          # code for GUI-subsystem exes invoked with &.
+          $p = Start-Process .\target\release\oneshot.exe -ArgumentList '--version' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "--version failed: $($p.ExitCode)" }
+          $p = Start-Process .\target\release\oneshot.exe -ArgumentList '--help' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "--help failed: $($p.ExitCode)" }
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
