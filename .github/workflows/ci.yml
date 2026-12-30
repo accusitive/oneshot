@@ -18,7 +18,7 @@ jobs:
     name: Windows (test + installer)
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -48,7 +48,7 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "--help failed: $($p.ExitCode)" }
 
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: oneshot-windows-${{ github.sha }}
           path: |
