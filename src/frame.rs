@@ -64,11 +64,32 @@ impl Frame {
     }
 }
 
-/// `oneshot-20260815-143022.png` inside `dir`, timestamp in local time
-/// (via the platform module) so filenames match what the user sees.
-pub fn timestamped_path(dir: &std::path::Path) -> PathBuf {
+/// `oneshot-20260815-143022.png`, local time (via the platform module)
+/// so filenames match what the user sees. Used as the pre-filled name
+/// in the Ctrl+S save-file dialog.
+pub fn timestamped_name() -> String {
     let (y, mo, d, h, mi, s) = crate::platform::local_now();
-    dir.join(format!("oneshot-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.png"))
+    format!("oneshot-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.png")
+}
+
+/// `oneshot-20260815-143022.png` inside `dir`.
+#[allow(dead_code)] // used by the Linux save path; Windows uses timestamped_name
+pub fn timestamped_path(dir: &std::path::Path) -> PathBuf {
+    dir.join(timestamped_name())
+}
+
+/// Append `.png` when `path` has no extension (the user typed a bare
+/// name into a save dialog); an existing extension is left alone.
+#[allow(dead_code)] // used by the Linux save dialog; Windows relies on DefExt
+pub fn with_png_extension(path: PathBuf) -> PathBuf {
+    match path.extension() {
+        None => {
+            let mut os = path.into_os_string();
+            os.push(".png");
+            PathBuf::from(os)
+        }
+        Some(_) => path,
+    }
 }
 
 /// Days-since-epoch -> civil date (Howard Hinnant's algorithm), UTC.
@@ -129,6 +150,26 @@ mod tests {
         let f = Frame::from_bottom_up(vec![1, 2, 3, 4, 5, 6, 7, 8], 1, 2);
         assert_eq!(&f.pixels[0..3], &[5, 6, 7]);
         assert_eq!(f.pixels[3], 255);
+    }
+
+    #[test]
+    fn png_extension_added_only_when_missing() {
+        assert_eq!(
+            with_png_extension(PathBuf::from("shot")),
+            PathBuf::from("shot.png")
+        );
+        assert_eq!(
+            with_png_extension(PathBuf::from("shot.png")),
+            PathBuf::from("shot.png")
+        );
+        assert_eq!(
+            with_png_extension(PathBuf::from("shot.PNG")),
+            PathBuf::from("shot.PNG")
+        );
+        assert_eq!(
+            with_png_extension(PathBuf::from("dir.with.dots/shot")),
+            PathBuf::from("dir.with.dots/shot.png")
+        );
     }
 
     #[test]

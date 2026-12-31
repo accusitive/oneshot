@@ -8,12 +8,18 @@ instantly → drag to select a region →
 | Key              | Action                                             |
 |------------------|----------------------------------------------------|
 | `Enter` / `Ctrl+C` | Copy the selection (or full screen) to the clipboard |
-| `Ctrl+S`         | Save the selection as PNG                          |
+| `Ctrl+S`         | Save the selection as PNG (save-file dialog)       |
 | `Esc`            | Cancel                                             |
 | Right-click      | Clear the selection (again to cancel)              |
 
 On Windows it lives in the system tray (double-click the tray icon, or use
 its menu to screenshot/quit). On Linux it runs as a background daemon.
+
+`Ctrl+S` opens the system save-file dialog, pre-filled with a timestamped
+filename in `--save-dir` (default `~/Pictures/Screenshots` on both
+platforms). On Linux the dialog is provided by `zenity` or `kdialog` when
+available; with neither installed, oneshot falls back to saving directly
+to that timestamped path in the save directory.
 
 **Default hotkeys:** `PrintScreen` and `Ctrl+Alt+Shift+S`.
 Override with `--key`, e.g. `--key super+shift+s`.

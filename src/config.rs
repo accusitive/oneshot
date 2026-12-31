@@ -69,7 +69,7 @@ Options:
                      Keys: a-z, 0-9, f1-f12, printscreen, insert, delete,
                      home, end.
                      Default: printscreen and ctrl+alt+shift+s
-  --save-dir <dir>   Directory for Ctrl+S saves
+  --save-dir <dir>   Initial directory in the Ctrl+S save dialog
                      (default: ~/Pictures/Screenshots)
   --daemonize        Linux: fork into the background (Windows: resident tray app)
   --check-update     Check GitHub for a newer release, print the result, exit
@@ -80,7 +80,7 @@ Options:
 Once running:
   Press the hotkey, drag to select a region, then:
     Enter or Ctrl+C   copy the selection (or full screen) to the clipboard
-    Ctrl+S            save the selection as PNG to the save directory
+    Ctrl+S            save the selection as PNG (save-file dialog)
     Esc               cancel
 ";
 

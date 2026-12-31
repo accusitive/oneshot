@@ -25,7 +25,7 @@
 //! setup is a single X screen, so all monitors are covered). Wayland is
 //! out of scope: there is no global-grab / root-capture equivalent.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CString};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
@@ -346,6 +346,22 @@ extern "C" {
     fn setsid() -> c_int;
     fn time(t: *mut i64) -> i64;
     fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    // Save-file dialog helper (fork/exec zenity or kdialog; see
+    // run_file_dialog). Plain pipes + waitpid keep this dependency-free:
+    // no GTK/Qt libraries are linked into the daemon.
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+    fn close(fd: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
+    fn _exit(status: c_int) -> !;
+    fn __errno_location() -> *mut c_int;
+}
+
+/// EINTR retry predicate for the read/waitpid loops in the save dialog.
+fn interrupted() -> bool {
+    unsafe { *__errno_location() == 4 } // EINTR
 }
 
 pub fn attach_parent_console() {}
@@ -1027,12 +1043,146 @@ fn confirm_copy(d: &mut Daemon, overlay: &mut Option<Overlay>) {
     }
 }
 
-fn confirm_save(d: &mut Daemon, overlay: &mut Option<Overlay>) {
-    if std::fs::create_dir_all(&d.save_dir).is_err() {
-        eprintln!("oneshot: cannot create save directory {}", d.save_dir.display());
-        return;
+/// Outcome of running an external save-file dialog program.
+enum SavePrompt {
+    Path(PathBuf),
+    /// The user dismissed the dialog; the save is aborted.
+    Cancelled,
+    /// The program is not installed (or failed to run); try the next one.
+    Unavailable,
+}
+
+/// Run `argv[0]` as a save-file dialog, capturing the chosen path from
+/// its stdout (zenity/kdialog print it there and exit 0; cancelling
+/// exits 1). The dialog is a separate process: the daemon stays free
+/// of any GTK/Qt dependency, at the cost of the dialog being whatever
+/// tool the desktop provides. Blocks until the dialog closes; X
+/// events simply queue in the socket meanwhile.
+fn run_file_dialog(argv: Vec<String>) -> SavePrompt {
+    let program = argv.first().cloned().unwrap_or_default();
+    let Ok(argv_c): Result<Vec<CString>, _> =
+        argv.iter().map(|a| CString::new(a.as_str())).collect()
+    else {
+        return SavePrompt::Unavailable;
+    };
+    let mut argv_ptrs: Vec<*const c_char> =
+        argv_c.iter().map(|a| a.as_ptr()).collect();
+    argv_ptrs.push(null());
+
+    unsafe {
+        let mut fds = [0 as c_int; 2];
+        if pipe(fds.as_mut_ptr()) != 0 {
+            return SavePrompt::Unavailable;
+        }
+        match fork() {
+            -1 => {
+                close(fds[0]);
+                close(fds[1]);
+                SavePrompt::Unavailable
+            }
+            0 => {
+                // Child: stdout -> pipe, then replace the image. Only
+                // async-signal-safe calls between fork and exec.
+                close(fds[0]);
+                dup2(fds[1], 1);
+                close(fds[1]);
+                execvp(argv_ptrs[0], argv_ptrs.as_ptr());
+                _exit(127); // exec failed: program not installed
+            }
+            pid => {
+                close(fds[1]);
+                let mut out: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 512];
+                loop {
+                    let n = read(fds[0], buf.as_mut_ptr() as *mut c_void, buf.len());
+                    if n > 0 {
+                        out.extend_from_slice(&buf[..n as usize]);
+                    } else if n < 0 && interrupted() {
+                        continue; // EINTR: retry
+                    } else {
+                        break; // EOF (or a real error: keep what we have)
+                    }
+                }
+                close(fds[0]);
+                let mut status = 0 as c_int;
+                while waitpid(pid, &mut status, 0) < 0 && interrupted() {
+                    // EINTR: a signal landed while waiting; keep waiting.
+                    // Any other error falls through with status still 0,
+                    // which reads as a successful exit with no output and
+                    // is treated as a cancellation below.
+                }
+                if status & 0x7f != 0 {
+                    SavePrompt::Cancelled // killed by a signal
+                } else {
+                    match (status >> 8) & 0xff {
+                        0 => {
+                            let text = String::from_utf8_lossy(&out);
+                            let chosen = text.trim();
+                            match chosen.lines().next() {
+                                Some(line) if !line.is_empty() => {
+                                    SavePrompt::Path(PathBuf::from(line))
+                                }
+                                _ => SavePrompt::Cancelled,
+                            }
+                        }
+                        127 => SavePrompt::Unavailable,
+                        1 => SavePrompt::Cancelled,
+                        other => {
+                            eprintln!("oneshot: {program} exited with status {other}");
+                            SavePrompt::Unavailable
+                        }
+                    }
+                }
+            }
+        }
     }
-    let (crop, path) = {
+}
+
+/// Ask the user where to save via the desktop's file dialog
+/// (zenity, then kdialog), pre-filled with `suggested`. Returns None
+/// only when the user cancels. When no dialog program is installed
+/// at all, fall back to the suggested path in the save directory so
+/// Ctrl+S still works on minimal installs (with a warning).
+fn prompt_for_save_path(suggested: &std::path::Path) -> Option<PathBuf> {
+    let suggested_str = suggested.to_string_lossy().into_owned();
+    let start_dir = suggested
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let attempts: Vec<Vec<String>> = vec![
+        vec![
+            "zenity".to_string(),
+            "--file-selection".to_string(),
+            "--save".to_string(),
+            "--title=Save screenshot".to_string(),
+            format!("--filename={suggested_str}"),
+        ],
+        vec![
+            "kdialog".to_string(),
+            "--getsavefilename".to_string(),
+            start_dir,
+            "PNG image (*.png)".to_string(),
+        ],
+    ];
+    for argv in attempts {
+        match run_file_dialog(argv) {
+            // The dialog may also have appended a ".png" preference the
+            // user stripped, leaving a bare filename.
+            SavePrompt::Path(p) => return Some(crate::frame::with_png_extension(p)),
+            SavePrompt::Cancelled => return None,
+            SavePrompt::Unavailable => continue,
+        }
+    }
+    eprintln!(
+        "oneshot: no save-dialog program found (install zenity for a file \
+         dialog); saving to {}",
+        suggested.display()
+    );
+    Some(suggested.to_path_buf())
+}
+
+fn confirm_save(d: &mut Daemon, overlay: &mut Option<Overlay>) {
+    let crop = {
         let ov = match overlay.as_ref() {
             Some(o) => o,
             None => return,
@@ -1041,13 +1191,24 @@ fn confirm_save(d: &mut Daemon, overlay: &mut Option<Overlay>) {
             Some(r) => r,
             None => return,
         };
-        let crop = match extract_crop(d, ov, rect) {
+        match extract_crop(d, ov, rect) {
             Some(f) => f,
             None => return,
-        };
-        (crop, crate::frame::timestamped_path(&d.save_dir))
+        }
     };
+    // Close the overlay (releasing the pointer/keyboard grabs) before
+    // the dialog opens, or the dialog could never take focus.
     close_overlay(d, overlay);
+    // save_dir is now only the dialog's starting folder. Create it so
+    // the suggested filename opens in place; if that fails the dialog
+    // still opens in its own default folder.
+    if std::fs::create_dir_all(&d.save_dir).is_err() {
+        eprintln!("oneshot: cannot create save directory {}", d.save_dir.display());
+    }
+    let suggested = crate::frame::timestamped_path(&d.save_dir);
+    let Some(path) = prompt_for_save_path(&suggested) else {
+        return;
+    };
     if let Err(e) = crop.save_png(&path) {
         eprintln!("oneshot: failed to save {}: {e}", path.display());
     }

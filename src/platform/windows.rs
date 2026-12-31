@@ -17,7 +17,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     GetLastError, COLORREF, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, GlobalFree, HANDLE,
     HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -32,6 +32,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Console::{
     AllocConsole, AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -46,6 +47,10 @@ use windows::Win32::System::Ole::CF_DIB;
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows::Win32::UI::Controls::Dialogs::{
+    CommDlgExtendedError, GetSaveFileNameW, OPENFILENAMEW, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL,
@@ -110,6 +115,10 @@ struct WinState {
     drag_cur: (i32, i32),
     // Persistent 1x1 black bitmap DC used for AlphaBlend dimming.
     dim_dc: HDC,
+    /// True while the modal Ctrl+S save dialog is up. The dialog pumps
+    /// messages on this thread, so a hotkey pressed during it would
+    /// otherwise be dispatched to `tray_proc` re-entrantly.
+    in_save_dialog: bool,
     hotkey_ids: Vec<i32>,
     /// A downloaded-manifest update waiting for the user to install it.
     update: Option<crate::update::UpdateInfo>,
@@ -379,6 +388,9 @@ fn cleanup_capture(st: &mut WinState) {
 
 fn trigger_capture() {
     let st = state();
+    if st.in_save_dialog {
+        return;
+    }
     if !st.overlay.is_invalid() {
         unsafe {
             let _ = SetForegroundWindow(st.overlay);
@@ -722,16 +734,75 @@ fn confirm_copy() {
     }
 }
 
+/// Show the system Save As dialog (GetSaveFileNameW), pre-filled with
+/// `suggested_name` in `initial_dir`. Returns None when the user
+/// cancels (a genuine dialog failure is logged).
+fn prompt_save_path(initial_dir: &std::path::Path, suggested_name: &str) -> Option<PathBuf> {
+    // Double-NUL-terminated filter list: "PNG image (*.png)" / "*.png",
+    // then "All files (*.*)" / "*.*".
+    let mut filter: Vec<u16> = Vec::new();
+    for part in ["PNG image (*.png)", "*.png", "All files (*.*)", "*.*"] {
+        filter.extend(part.encode_utf16());
+        filter.push(0);
+    }
+    filter.push(0);
+
+    let mut file_buf = vec![0u16; 4096];
+    for (dst, src) in file_buf.iter_mut().zip(suggested_name.encode_utf16()) {
+        *dst = src;
+    }
+    let initial_dir_wide = wide(&initial_dir.to_string_lossy());
+    // A nonexistent initial directory makes the dialog fail to open, so
+    // only pass one that exists (confirm_save creates save_dir first).
+    let initial_dir = if initial_dir.is_dir() {
+        PCWSTR(initial_dir_wide.as_ptr())
+    } else {
+        PCWSTR::null()
+    };
+
+    state().in_save_dialog = true;
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        // No owner: the overlay is already destroyed and the tray window
+        // is message-only; an unowned dialog centres on the screen.
+        hwndOwner: HWND::default(),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrInitialDir: initial_dir,
+        lpstrTitle: w!("Save screenshot"),
+        Flags: OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST,
+        lpstrDefExt: w!("png"),
+        ..Default::default()
+    };
+    let ok = unsafe { GetSaveFileNameW(&mut ofn).as_bool() };
+    state().in_save_dialog = false;
+
+    if !ok {
+        // CommDlgExtendedError() == 0 (CDERR_GENERALCODES) is the user
+        // pressing Cancel/Esc; anything else is a real failure.
+        let err = unsafe { CommDlgExtendedError() }.0;
+        if err != 0 {
+            debug_log(&format!("oneshot: save dialog failed (error {err})"));
+        }
+        return None;
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let chosen = String::from_utf16_lossy(&file_buf[..end]);
+    if chosen.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(chosen))
+    }
+}
+
 fn confirm_save() {
     let st = state();
     let (l, t, r, b) = match current_rect(st) {
         Some(v) => v,
         None => return,
     };
-    if std::fs::create_dir_all(&st.save_dir).is_err() {
-        debug_log("oneshot: cannot create save directory");
-        return;
-    }
     let frame = match extract_frame(st, l, t, r, b) {
         Some(f) => f,
         None => {
@@ -739,13 +810,22 @@ fn confirm_save() {
             return;
         }
     };
-    let path = crate::frame::timestamped_path(&st.save_dir);
+    // The save directory is only the dialog's starting folder now, but
+    // create it so the dialog opens there (and it exists for the
+    // timestamped suggestion). Failure just means the dialog opens in
+    // its own default folder.
+    let _ = std::fs::create_dir_all(&st.save_dir);
+    let save_dir = st.save_dir.clone();
     let overlay = st.overlay;
-    // Close first: the user sees the overlay vanish instantly; the PNG
-    // write (milliseconds) happens with the overlay already gone.
+    // Close first: the fullscreen topmost overlay would otherwise sit
+    // over the save dialog. Cancelling the dialog ends the capture,
+    // just like Esc.
     unsafe {
         let _ = DestroyWindow(overlay);
     }
+    let Some(path) = prompt_save_path(&save_dir, &crate::frame::timestamped_name()) else {
+        return;
+    };
     if let Err(e) = frame.save_png(&path) {
         debug_log(&format!("oneshot: failed to save {}: {e}", path.display()));
     }
@@ -1139,6 +1219,13 @@ pub fn run(cfg: Config) -> i32 {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
 
+    // The Explorer-style save dialog (GetSaveFileNameW) needs a COM
+    // apartment on this thread; initialise once for the process
+    // lifetime (single-threaded daemon, nothing else uses COM).
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
     // Single instance: a second daemon would fight over the same hotkeys.
     unsafe {
         let Ok(_mutex) = CreateMutexW(None, false, w!("OneShotSingleton")) else {
@@ -1225,6 +1312,7 @@ pub fn run(cfg: Config) -> i32 {
                 drag_start: (0, 0),
                 drag_cur: (0, 0),
                 dim_dc,
+                in_save_dialog: false,
                 hotkey_ids: Vec::new(),
                 update: None,
             }));
