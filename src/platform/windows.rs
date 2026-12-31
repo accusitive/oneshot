@@ -62,10 +62,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, HCURSOR, HICON, HWND_MESSAGE, HWND_TOPMOST,
-    ICONINFO, IDC_CROSS, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    ICONINFO, IDC_CROSS, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
     WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
@@ -82,6 +83,11 @@ const ID_TAKE: usize = 1001;
 const ID_QUIT: usize = 1002;
 const ID_INSTALL_UPDATE: usize = 1003;
 const ID_CHECK_UPDATE: usize = 1004;
+const ID_CONFIGURE: usize = 1005;
+/// Posted by oneshot-config.exe after it saves the config file, asking
+/// the tray window to re-read it (hotkeys re-register live). The value
+/// must match config-ui/src/config_file.hpp.
+const WM_RELOAD_CONFIG: u32 = WM_USER + 101;
 const TRAY_ID: u32 = 1;
 
 struct Capture {
@@ -1069,12 +1075,107 @@ fn start_update_install() {
     crate::update::spawn_download(info, addr);
 }
 
+/// Register every hotkey in `hotkeys` on `hwnd`; returns the ids that
+/// registered (possibly fewer, possibly empty).
+fn register_hotkey_set(hwnd: HWND, hotkeys: &[Hotkey]) -> Vec<i32> {
+    let mut ids = Vec::new();
+    for (i, hk) in hotkeys.iter().enumerate() {
+        let id = (i + 1) as i32;
+        if unsafe { RegisterHotKey(Some(hwnd), id, modifiers_for(hk), vk_for(hk)) }.is_ok() {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// Launch the separate oneshot-config.exe (liquid-glass settings UI)
+/// sitting next to this executable, anchored at the tray-menu click
+/// point so it flies out beside the tray icon. A second Configure…
+/// click just foregrounds the window that is already open.
+fn launch_configure(anchor: POINT) {
+    unsafe {
+        let existing = FindWindowW(w!("OneShot.Config"), PCWSTR::null()).unwrap_or_default();
+        if !existing.is_invalid() {
+            let _ = SetForegroundWindow(existing);
+            return;
+        }
+    }
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("oneshot-config.exe")))
+        .filter(|p| p.is_file());
+    let Some(exe) = exe else {
+        debug_log("oneshot: oneshot-config.exe not found next to oneshot.exe");
+        balloon(
+            state(),
+            "oneshot",
+            "oneshot-config.exe not found next to oneshot.exe.",
+        );
+        return;
+    };
+    match std::process::Command::new(&exe)
+        .arg(format!("--anchor-x={}", anchor.x))
+        .arg(format!("--anchor-y={}", anchor.y))
+        .spawn()
+    {
+        Ok(_) => {}
+        Err(e) => debug_log(&format!("oneshot: failed to launch oneshot-config: {e}")),
+    }
+}
+
+/// Re-read the config file (posted by oneshot-config.exe after a save)
+/// and apply it live: save directory, update-check gate, and hotkey
+/// re-registration. Command-line --key/--save-dir still win over the
+/// file, and if no new hotkey registers the previous set is restored.
+fn reload_config(hwnd: HWND) {
+    let st = state();
+    let file = crate::config::load_persisted();
+
+    let save_dir = st
+        .cfg
+        .save_dir
+        .clone()
+        .or_else(|| file.save_dir.clone())
+        .unwrap_or_else(default_save_dir);
+    // A CLI --no-check-update stays in effect for this run.
+    let check_updates = st.cfg.check_updates && file.check_updates.unwrap_or(true);
+    let hotkeys = if st.cfg.key_specified {
+        st.cfg.hotkeys.clone()
+    } else {
+        file.hotkeys.clone().unwrap_or_else(|| st.cfg.hotkeys.clone())
+    };
+
+    for id in &st.hotkey_ids {
+        unsafe {
+            let _ = UnregisterHotKey(Some(hwnd), *id);
+        }
+    }
+    let registered = register_hotkey_set(hwnd, &hotkeys);
+    if registered.is_empty() {
+        let restored = register_hotkey_set(hwnd, &st.cfg.hotkeys.clone());
+        st.hotkey_ids = restored;
+        debug_log("oneshot: configured hotkeys unavailable; keeping previous bindings");
+        balloon(
+            st,
+            "oneshot",
+            "Couldn't register the new hotkeys. Previous ones kept.",
+        );
+        return;
+    }
+    st.hotkey_ids = registered;
+    st.cfg.hotkeys = hotkeys;
+    st.cfg.check_updates = check_updates;
+    st.save_dir = save_dir;
+    balloon(st, "oneshot", "Configuration reloaded.");
+}
+
 fn show_tray_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
         let _ = AppendMenuW(menu, MF_STRING, ID_TAKE, w!("Take screenshot"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_CONFIGURE, w!("Configure\u{2026}"));
         let update_label = state()
             .update
             .as_ref()
@@ -1082,7 +1183,10 @@ fn show_tray_menu(hwnd: HWND) {
         if let Some(label) = &update_label {
             let _ = AppendMenuW(menu, MF_STRING, ID_INSTALL_UPDATE, PCWSTR(label.as_ptr()));
         }
-        let _ = AppendMenuW(menu, MF_STRING, ID_CHECK_UPDATE, w!("Check for updates"));
+        if state().cfg.check_updates {
+            let _ = AppendMenuW(menu, MF_STRING, ID_CHECK_UPDATE, w!("Check for updates"));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -1100,6 +1204,7 @@ fn show_tray_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         match cmd {
             ID_TAKE => trigger_capture(),
+            ID_CONFIGURE => launch_configure(pt),
             ID_INSTALL_UPDATE => start_update_install(),
             ID_CHECK_UPDATE => crate::update::spawn_check(hwnd.0 as usize, true),
             ID_QUIT => {
@@ -1119,6 +1224,10 @@ unsafe extern "system" fn tray_proc(
     match msg {
         WM_HOTKEY => {
             trigger_capture();
+            LRESULT(0)
+        }
+        WM_RELOAD_CONFIG => {
+            reload_config(hwnd);
             LRESULT(0)
         }
         WM_TRAY_MSG => {
@@ -1356,7 +1465,10 @@ pub fn run(cfg: Config) -> i32 {
 
         // Daily background update check (throttled inside update.rs; only
         // ever surfaces as a balloon/menu item when a release is newer).
-        crate::update::spawn_check(tray.0 as usize, false);
+        // Skipped when disabled via --no-check-update / the config file.
+        if state().cfg.check_updates {
+            crate::update::spawn_check(tray.0 as usize, false);
+        }
 
         // Message loop. Blocks in the kernel when idle: 0% CPU, and the
         // only pages touched are the ones the message queue itself needs.

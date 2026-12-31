@@ -1,12 +1,12 @@
 ; oneshot installer (Inno Setup 6). Per-user install: no administrator
 ; rights needed, everything lands under %LOCALAPPDATA%\Programs\oneshot.
 ; Build it with installer\build.ps1 (or directly:
-;   ISCC.exe /DMyAppVersion=0.2.0 installer\oneshot.iss ).
+;   ISCC.exe /DMyAppVersion=0.3.0 installer\oneshot.iss ).
 ; The version must match Cargo.toml; CI passes it in automatically.
 
 #define MyAppName "oneshot"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.3.0"
 #endif
 
 [Setup]
@@ -43,6 +43,7 @@ Name: "startup"; Description: "Start oneshot automatically when Windows starts";
 
 [Files]
 Source: "..\target\release\oneshot.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\oneshot-config.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
 
 [Registry]
@@ -58,6 +59,7 @@ Filename: "{app}\oneshot.exe"; Description: "Launch oneshot"; Flags: nowait post
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM oneshot.exe /F"; Flags: runhidden waituntilterminated; RunOnceId: "KillOneshot"
+Filename: "{sys}\taskkill.exe"; Parameters: "/IM oneshot-config.exe /F"; Flags: runhidden waituntilterminated; RunOnceId: "KillOneshotConfig"
 
 [Code]
 // The daemon holds its exe open, so it must be gone before files are
@@ -67,6 +69,7 @@ var
   ResultCode: Integer;
 begin
   Result := Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM oneshot.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM oneshot-config.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(300);
 end;
 

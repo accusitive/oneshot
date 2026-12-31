@@ -13,7 +13,11 @@ instantly → drag to select a region →
 | Right-click      | Clear the selection (again to cancel)              |
 
 On Windows it lives in the system tray (double-click the tray icon, or use
-its menu to screenshot/quit). On Linux it runs as a background daemon.
+its menu to screenshot/quit). Right-click the tray icon → **Configure…**
+opens a separate liquid-glass settings window (`oneshot-config.exe`, shipped
+next to `oneshot.exe` by the installer) for the hotkeys, save directory,
+update checks, and autostart; saving there reloads the running daemon live.
+On Linux it runs as a background daemon.
 
 `Ctrl+S` opens the system save-file dialog, pre-filled with a timestamped
 filename in `--save-dir` (default `~/Pictures/Screenshots` on both
@@ -23,6 +27,15 @@ to that timestamped path in the save directory.
 
 **Default hotkeys:** `PrintScreen` and `Ctrl+Alt+Shift+S`.
 Override with `--key`, e.g. `--key super+shift+s`.
+
+**Configuration file:** hotkeys, save directory, and the update-check
+toggle persist in `config.ini` — `%LOCALAPPDATA%\oneshot\config.ini` on
+Windows, `~/.config/oneshot/config.ini` on Linux. It's flat `key = value`
+lines (`hotkey = …` repeatable, `save_dir = …`, `check_updates = …`,
+`autostart = …`, plus `glass.*` appearance values for the config window);
+command-line flags override the file. On Windows the daemon re-reads it
+live when the Configure… window saves; on Linux (where the editor doesn't
+run) restart the daemon to apply edits.
 
 ## Install (Windows)
 
@@ -47,7 +60,7 @@ SHA-256 against the release manifest, and installs it — oneshot closes
 and restarts as part of the upgrade.
 
 ```sh
-oneshot [--key <spec>] [--save-dir <dir>] [--daemonize]
+oneshot [--key <spec>] [--save-dir <dir>] [--daemonize] [--no-check-update]
 ```
 
 Modifiers: `ctrl`, `alt`, `shift`, `super`. Keys: `a–z`, `0–9`, `f1–f24`,
@@ -119,7 +132,18 @@ Or just launch `oneshot --daemonize` from your autostart/`exec` line.
 
 ### Windows
 
-For end users, the installer above. From source, the same build plus
+For end users, the installer above. From source, `cargo build --release`
+produces just the daemon; the Configure… window is a separate C++ binary
+under `config-ui\` (CMake + MSVC, adapted from the sibling
+`../imguiglass` proof of concept):
+
+```powershell
+cmake -S config-ui -B target\config-ui
+cmake --build target\config-ui --config Release
+copy target\config-ui\bin\oneshot-config.exe target\release\
+```
+
+`installer\build.ps1` runs both builds. The same build plus
 [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install
 JRSoftware.InnoSetup`) produces `target\installer\oneshot-setup.exe`:
 
@@ -144,8 +168,9 @@ git tag v0.2.0 && git push origin v0.2.0
 
 `.github/workflows/release.yml` fails if the tag doesn't match
 `Cargo.toml`, then publishes a GitHub release with `oneshot-setup.exe`,
-the portable `oneshot.exe`, `SHA256SUMS.txt`, and `latest.json` (the
-manifest the in-app updater polls — its `sha256` is the installer's).
+the portable `oneshot.exe` + `oneshot-config.exe`, `SHA256SUMS.txt`, and
+`latest.json` (the manifest the in-app updater polls — its `sha256` is
+the installer's).
 
 ## Limitations / roadmap
 
@@ -162,3 +187,11 @@ manifest the in-app updater polls — its `sha256` is the installer's).
 - On Windows, `PrintScreen` may be claimed by the Snipping Tool's
   "use Print Screen to open screen snipping" setting; `Ctrl+Alt+Shift+S`
   is always registered as a fallback.
+- The Configure… window (`oneshot-config.exe`, Windows only) samples a
+  live desktop capture excluded from screen capture, so screenshots
+  (including oneshot's own) can't include it — set
+  `ONESHOT_GLASS_ALLOW_CAPTURE=1` when launching it to opt out for
+  screenshots/sharing (backdrop then uses a masked fallback). Its glass sliders live
+  under a collapsed "Liquid glass" section and persist to the `glass.*`
+  values in `config.ini` (defaults: blur 25px, refraction 8px,
+  dispersion 0.63, tint 0).

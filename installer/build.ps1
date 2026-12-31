@@ -7,9 +7,13 @@
   (e.g. `winget install JRSoftware.InnoSetup` or `choco install innosetup`);
   set $env:ISCC_PATH to override the ISCC.exe location. Output:
   target\installer\oneshot-setup.exe (plus its SHA-256 on the console).
+  Also builds config-ui\ (the separate C++ oneshot-config.exe launched
+  from the tray's Configure... item; needs CMake + MSVC) into
+  target\release\ next to the daemon.
 
 .PARAMETER SkipCargoBuild
-  Reuse target\release\oneshot.exe instead of running cargo build --release.
+  Reuse target\release\oneshot.exe instead of running cargo build --release
+  (the config-ui binary is likewise reused when it is already built).
 #>
 param([switch]$SkipCargoBuild)
 
@@ -27,6 +31,25 @@ try {
     }
     if (-not (Test-Path "$root\target\release\oneshot.exe")) {
         throw "target\release\oneshot.exe not found (run without -SkipCargoBuild)"
+    }
+
+    # Configure... UI: a separate C++ binary sitting next to the daemon.
+    $configExe = "$root\target\release\oneshot-config.exe"
+    if (-not ($SkipCargoBuild -and (Test-Path $configExe))) {
+        if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            throw "cmake not found; required to build config-ui\oneshot-config.exe (or install CMake + MSVC and retry)."
+        }
+        cmake -S "$root\config-ui" -B "$root\target\config-ui"
+        if ($LASTEXITCODE -ne 0) { throw "cmake configure for config-ui failed" }
+        # Debug and Release share bin\oneshot-config.exe; force a fresh
+        # Release link so a stale Debug exe can never be packaged.
+        Remove-Item "$root\target\config-ui\bin\oneshot-config.exe" -Force -ErrorAction SilentlyContinue
+        cmake --build "$root\target\config-ui" --config Release
+        if ($LASTEXITCODE -ne 0) { throw "config-ui build failed" }
+        Copy-Item "$root\target\config-ui\bin\oneshot-config.exe" $configExe -Force
+    }
+    if (-not (Test-Path $configExe)) {
+        throw "target\release\oneshot-config.exe not found after config-ui build"
     }
 
     $iscc = $null
