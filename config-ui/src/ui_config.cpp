@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -126,6 +128,498 @@ ImVec4 AccentAt(const ConfigUiState &state, const ImVec4 &onDark, const ImVec4 &
                 const char *text) {
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     return LightAt(state, pos, ImGui::CalcTextSize(text)) ? onLight : onDark;
+}
+
+// ---------------------------------------------------------------------------
+// Recent screenshots: a filmstrip of thumbnails from the save
+// directory. Every filesystem touch (listing, decoding, clipboard
+// preparation) runs on the RecentScreenshots worker thread; this
+// side only drains finished results, uploads at most a few textures
+// per frame, and draws the cells near the viewport.
+
+constexpr int kMaxRecentTextures = 64;
+constexpr int kUploadsPerFrame = 4;
+constexpr float kRecentCellW = 112.0f;
+constexpr float kRecentCellGap = 8.0f;
+constexpr float kRecentImgH = 63.0f;
+
+void DestroyEntryTexture(ConfigUiState &state, ConfigUiState::RecentEntry &entry) {
+    if (entry.texture && state.destroy_texture) state.destroy_texture(entry.texture);
+    entry.texture = 0;
+    entry.tex_w = entry.tex_h = 0;
+}
+
+std::string EffectiveRecentDir(const ConfigUiState &state) {
+    std::string dir = TrimCopy(state.save_dir_buf.data());
+    return dir.empty() ? state.base.save_dir : dir;
+}
+
+void EvictRecentTexturesIfNeeded(ConfigUiState &state) {
+    int count = 0;
+    for (const auto &e : state.recent_entries)
+        if (e.texture) count++;
+    const int center = state.recent_visible_first >= 0
+                           ? (state.recent_visible_first + state.recent_visible_last) / 2
+                           : 0;
+    while (count >= kMaxRecentTextures) {
+        int best = -1, bestDist = -1;
+        for (size_t i = 0; i < state.recent_entries.size(); i++) {
+            const auto &e = state.recent_entries[i];
+            if (!e.texture) continue;
+            if (static_cast<int>(i) >= state.recent_visible_first &&
+                static_cast<int>(i) <= state.recent_visible_last)
+                continue; // never evict what's on screen
+            const int dist = std::abs(static_cast<int>(i) - center);
+            if (dist > bestDist) {
+                bestDist = dist;
+                best = static_cast<int>(i);
+            }
+        }
+        if (best < 0) break;
+        auto &victim = state.recent_entries[static_cast<size_t>(best)];
+        state.recent.ForgetThumbnail(victim.info.path); // allow re-decode
+        DestroyEntryTexture(state, victim);
+        count--;
+    }
+}
+
+// Drain worker results and trigger scans. Runs before any widget is
+// drawn this frame; all work here is bounded and I/O-free.
+void PollRecentScreenshots(ConfigUiState &state) {
+    const double now = ImGui::GetTime();
+    const std::string effDir = EffectiveRecentDir(state);
+
+    // Scan triggering: debounced directory changes, then a periodic
+    // rescan (5s) while open so shots taken/saved meanwhile appear.
+    if (effDir != state.recent_pending_dir) {
+        state.recent_pending_dir = effDir;
+        state.recent_pending_since = now;
+    }
+    const bool settled =
+        !state.recent_scanned || (now - state.recent_pending_since >= 0.4);
+    if (!effDir.empty() && !state.recent_scan_outstanding && settled &&
+        (effDir != state.recent_dir ||
+         (state.recent_open && now - state.recent_last_scan >= 5.0))) {
+        state.recent.RequestScan(effDir);
+        state.recent_scan_outstanding = true;
+    }
+
+    // Apply scan results, merging by path so surviving entries keep
+    // their uploaded textures across rescans.
+    RecentScreenshots::ScanResult scan;
+    while (state.recent.PollScan(scan)) {
+        state.recent_scan_outstanding = false;
+        if (scan.dir != effDir) continue; // stale: dir changed meanwhile
+        std::unordered_map<std::string, size_t> oldIndex;
+        for (size_t i = 0; i < state.recent_entries.size(); i++)
+            oldIndex[state.recent_entries[i].info.path] = i;
+        std::vector<char> carried(state.recent_entries.size(), 0);
+        std::vector<ConfigUiState::RecentEntry> fresh;
+        fresh.reserve(scan.entries.size());
+        for (const ScreenshotEntryInfo &info : scan.entries) {
+            const auto it = oldIndex.find(info.path);
+            if (it != oldIndex.end() && !carried[it->second]) {
+                carried[it->second] = 1;
+                ConfigUiState::RecentEntry entry = std::move(state.recent_entries[it->second]);
+                // A changed file (e.g. one still being written when
+                // its first decode failed) gets another chance.
+                if (entry.info.size != info.size || entry.info.mtime != info.mtime)
+                    entry.failed = false;
+                entry.info = info;
+                fresh.push_back(std::move(entry));
+            } else {
+                ConfigUiState::RecentEntry entry;
+                entry.info = info;
+                fresh.push_back(std::move(entry));
+            }
+        }
+        for (size_t i = 0; i < state.recent_entries.size(); i++)
+            if (!carried[i]) DestroyEntryTexture(state, state.recent_entries[i]);
+        const bool dirChanged = scan.dir != state.recent_dir;
+        state.recent_entries = std::move(fresh);
+        state.recent_dir = scan.dir;
+        state.recent_dir_exists = scan.dir_exists;
+        state.recent_scanned = true;
+        state.recent_last_scan = now;
+        if (dirChanged) {
+            state.recent_reset_scroll = true;
+            state.recent_scroll_target = -1.0f;
+            state.recent_scroll_applied = -1.0f;
+        }
+    }
+
+    // Thumbnail results land as pending pixels on their entries.
+    RecentScreenshots::ThumbResult thumb;
+    std::unordered_map<std::string, size_t> index;
+    bool haveIndex = false;
+    while (state.recent.PollThumb(thumb)) {
+        if (!haveIndex) {
+            haveIndex = true;
+            for (size_t i = 0; i < state.recent_entries.size(); i++)
+                index[state.recent_entries[i].info.path] = i;
+        }
+        const auto it = index.find(thumb.path);
+        if (it == index.end()) continue; // file vanished in a rescan
+        ConfigUiState::RecentEntry &entry = state.recent_entries[it->second];
+        if (thumb.ok) {
+            entry.orig_w = thumb.width;
+            entry.orig_h = thumb.height;
+            // A duplicate delivery (requested set was cleared by a
+            // rescan mid-decode) must not strand pixels on an entry
+            // that already has its texture.
+            if (!entry.texture) {
+                entry.pending_w = thumb.thumb_w;
+                entry.pending_h = thumb.thumb_h;
+                entry.pending_rgba = std::move(thumb.rgba);
+            }
+            entry.failed = false;
+        } else {
+            entry.failed = true;
+            entry.pending_rgba.clear();
+            entry.pending_w = entry.pending_h = 0;
+        }
+    }
+
+    // Copy feedback from the worker.
+    RecentScreenshots::CopyResult copy;
+    while (state.recent.PollCopy(copy)) {
+        state.recent_copy_pending = false;
+        if (copy.ok) {
+            state.recent_status = "Copied to clipboard";
+            state.recent_status_ok = true;
+            state.recent_status_until = now + 3.5;
+        } else {
+            state.recent_status = copy.error.empty() ? "Copy failed." : copy.error;
+            state.recent_status_ok = false;
+            state.recent_status_until = now + 6.0;
+        }
+    }
+
+    // Upload a bounded number of decoded thumbnails this frame;
+    // texture creation is the only GPU work and it stays off the
+    // critical path by being spread across frames.
+    int uploads = 0;
+    for (auto &entry : state.recent_entries) {
+        if (uploads >= kUploadsPerFrame) break;
+        if (entry.pending_rgba.empty() || entry.texture) continue;
+        if (!state.create_texture) {
+            entry.failed = true;
+            entry.pending_rgba.clear();
+            continue;
+        }
+        EvictRecentTexturesIfNeeded(state);
+        entry.texture = state.create_texture(entry.pending_w, entry.pending_h,
+                                             entry.pending_rgba.data());
+        if (!entry.texture) entry.failed = true; // GPU rejected it; show tile
+        entry.tex_w = entry.pending_w;
+        entry.tex_h = entry.pending_h;
+        std::vector<uint8_t>().swap(entry.pending_rgba);
+        entry.pending_w = entry.pending_h = 0;
+        uploads++;
+    }
+}
+
+std::string EllipsizeToWidth(const std::string &text, float maxWidth) {
+    if (ImGui::CalcTextSize(text.c_str()).x <= maxWidth) return text;
+    std::string out = text;
+    while (!out.empty() && ImGui::CalcTextSize((out + "...").c_str()).x > maxWidth)
+        out.pop_back();
+    return out + "...";
+}
+
+// "oneshot-20261224-203033.png" -> "2026-12-24 20:30:33"; other names
+// pass through unchanged (the caller ellipsizes to the cell width).
+std::string RecentDisplayName(const std::string &filename) {
+    const std::string prefix = "oneshot-";
+    if (filename.rfind(prefix, 0) == 0 && filename.size() == prefix.size() + 15 + 4 &&
+        filename.compare(filename.size() - 4, 4, ".png") == 0) {
+        const std::string s = filename.substr(prefix.size(), 15);
+        return s.substr(0, 4) + "-" + s.substr(4, 2) + "-" + s.substr(6, 2) + " " +
+               s.substr(9, 2) + ":" + s.substr(11, 2) + ":" + s.substr(13, 2);
+    }
+    return filename;
+}
+
+std::string FormatFileSize(uint64_t size) {
+    char buf[40];
+    if (size >= 1024 * 1024)
+        std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(size) / (1024 * 1024));
+    else if (size >= 1024)
+        std::snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(size) / 1024);
+    else
+        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(size));
+    return buf;
+}
+
+void DrawRecentScreenshots(ConfigUiState &state) {
+    ImGui::Spacing();
+    DrawSeparator(state);
+
+    const std::string effDir = EffectiveRecentDir(state);
+    const float refreshW = SmallButtonSize("Refresh").x;
+    {
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        const ImVec2 size(ImGui::CalcTextSize("Recent screenshots").x +
+                              ImGui::GetFrameHeight(),
+                          ImGui::GetTextLineHeight());
+        PushControls(LightAt(state, pos, size));
+        // recent_open defaults to true; ImGui's own tree state defaults
+        // to closed, so seed it once (later frames keep the user's).
+        ImGui::SetNextItemOpen(state.recent_open, ImGuiCond_Once);
+        state.recent_open = ImGui::CollapsingHeader("Recent screenshots");
+        PopControls();
+    }
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x -
+                         refreshW);
+    {
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        PushControls(LightAt(state, pos, ImVec2(refreshW, ImGui::GetFrameHeight())));
+        const bool clicked = ImGui::Button("Refresh", ImVec2(refreshW, 0.0f));
+        PopControls();
+        if (clicked && !effDir.empty()) {
+            state.recent.RequestScan(effDir);
+            state.recent_scan_outstanding = true;
+        }
+    }
+    if (!state.recent_open) {
+        state.recent_visible_first = state.recent_visible_last = -1;
+        return;
+    }
+
+    auto drawDisabledLine = [&state](const std::string &text) {
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        PushControls(LightAt(state, pos, ImGui::CalcTextSize(text.c_str())));
+        ImGui::TextDisabled("%s", text.c_str());
+        PopControls();
+    };
+
+    if (effDir.empty()) {
+        drawDisabledLine("Set a save directory above to see recent screenshots.");
+        return;
+    }
+    if (!state.recent_scanned) {
+        drawDisabledLine("Looking for screenshots...");
+        return;
+    }
+    if (state.recent_entries.empty()) {
+        if (!state.recent_dir_exists) {
+            drawDisabledLine("Save folder doesn't exist yet:");
+            const float w = ImGui::GetContentRegionAvail().x;
+            drawDisabledLine(EllipsizeToWidth(effDir, w));
+        } else {
+            drawDisabledLine("No PNG screenshots in this folder yet.");
+            const float w = ImGui::GetContentRegionAvail().x;
+            drawDisabledLine(EllipsizeToWidth(effDir, w));
+        }
+        return;
+    }
+
+    const float captionH = ImGui::GetTextLineHeightWithSpacing() * 2.0f;
+    const float cellH = kRecentImgH + 2.0f + captionH;
+    const float stripH = cellH + 16.0f;
+    const float stride = kRecentCellW + kRecentCellGap;
+    const int count = static_cast<int>(state.recent_entries.size());
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 10.0f);
+    if (!ImGui::BeginChild("##recentstrip", ImVec2(-1.0f, stripH),
+                           ImGuiChildFlags_Borders,
+                           ImGuiWindowFlags_HorizontalScrollbar)) {
+        ImGui::EndChild();
+        ImGui::PopStyleVar(2);
+        return;
+    }
+
+    if (state.recent_reset_scroll) {
+        ImGui::SetScrollX(0.0f);
+        state.recent_scroll_target = -1.0f;
+        state.recent_scroll_applied = 0.0f;
+        state.recent_reset_scroll = false;
+    }
+
+    // Smooth wheel scrolling: wheel input moves a target, the actual
+    // scroll eases toward it. Grabbing the scrollbar resyncs instantly.
+    {
+        const float scrollX0 = ImGui::GetScrollX();
+        const float maxX = ImGui::GetScrollMaxX();
+        if (state.recent_scroll_applied < 0.0f)
+            state.recent_scroll_applied = scrollX0;
+        if (std::fabs(scrollX0 - state.recent_scroll_applied) > 1.0f) {
+            state.recent_scroll_target = scrollX0;
+            state.recent_scroll_applied = scrollX0;
+        }
+        const ImGuiIO &io = ImGui::GetIO();
+        if (ImGui::IsWindowHovered()) {
+            // Shift+wheel is normalized into MouseWheelH by ImGui, so
+            // plain wheel and trackpad horizontal scrolls both land here.
+            const float wheel = io.MouseWheelH + io.MouseWheel;
+            if (wheel != 0.0f) {
+                const float base = state.recent_scroll_target >= 0.0f
+                                       ? state.recent_scroll_target
+                                       : scrollX0;
+                state.recent_scroll_target =
+                    std::clamp(base - wheel * 72.0f, 0.0f, maxX);
+            }
+        }
+        if (state.recent_scroll_target >= 0.0f) {
+            const float diff = state.recent_scroll_target - scrollX0;
+            const float step = diff * (1.0f - std::exp(-io.DeltaTime * 14.0f));
+            if (std::fabs(diff) < 0.5f || std::fabs(step) < 0.01f) {
+                ImGui::SetScrollX(state.recent_scroll_target);
+                state.recent_scroll_applied = state.recent_scroll_target;
+                state.recent_scroll_target = -1.0f;
+            } else {
+                const float next = scrollX0 + step;
+                ImGui::SetScrollX(next);
+                state.recent_scroll_applied = next;
+            }
+        }
+    }
+
+    const float scrollX = ImGui::GetScrollX();
+    const float availW = ImGui::GetContentRegionAvail().x;
+    const int first = std::clamp(static_cast<int>(scrollX / stride) - 2, 0, count - 1);
+    const int last = std::clamp(static_cast<int>((scrollX + availW) / stride) + 2, first,
+                                count - 1);
+    state.recent_visible_first = first;
+    state.recent_visible_last = last;
+
+    // Ask the worker for visible thumbnails we don't have yet,
+    // nearest the viewport first (plain left-to-right order here).
+    for (int i = first; i <= last; i++) {
+        ConfigUiState::RecentEntry &entry = state.recent_entries[static_cast<size_t>(i)];
+        if (!entry.texture && !entry.failed && entry.pending_rgba.empty())
+            state.recent.RequestThumbnail(entry.info.path);
+    }
+
+    const ImVec2 origin = ImGui::GetCursorPos();
+    const ImVec2 stripMin = ImGui::GetWindowPos();
+    const bool light = LightAt(state, stripMin, ImVec2(ImGui::GetWindowWidth(), stripH));
+    const ImVec4 cellBg = light ? ImVec4(0.05f, 0.05f, 0.07f, 0.10f)
+                                : ImVec4(1.0f, 1.0f, 1.0f, 0.10f);
+    const ImU32 cellBgU32 = ImGui::ColorConvertFloat4ToU32(cellBg);
+    const ImU32 placeholderU32 = ImGui::ColorConvertFloat4ToU32(
+        light ? ImVec4(0.07f, 0.07f, 0.09f, 0.65f) : ImVec4(0.93f, 0.93f, 0.95f, 0.65f));
+    const double now = ImGui::GetTime();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+
+    PushControls(light);
+    for (int i = first; i <= last; i++) {
+        ConfigUiState::RecentEntry &entry = state.recent_entries[static_cast<size_t>(i)];
+        const float cellX = origin.x + static_cast<float>(i) * stride;
+        ImGui::PushID(i);
+        ImGui::SetCursorPos(ImVec2(cellX, origin.y));
+        const ImVec2 cellMin = ImGui::GetCursorScreenPos();
+        dl->AddRectFilled(cellMin, ImVec2(cellMin.x + kRecentCellW, cellMin.y + cellH),
+                          cellBgU32, 8.0f);
+
+        ImGui::InvisibleButton("##cell", ImVec2(kRecentCellW, cellH));
+        const bool hovered = ImGui::IsItemHovered();
+
+        if (ImGui::BeginPopupContextItem("##shotctx")) {
+            if (ImGui::MenuItem("Copy image")) {
+                state.recent.RequestCopy(entry.info.path);
+                state.recent_copy_pending = true;
+            }
+#if defined(_WIN32)
+            const char *revealLabel = "Show in Explorer";
+#else
+            const char *revealLabel = "Show in file manager";
+#endif
+            if (ImGui::MenuItem(revealLabel) && state.reveal_screenshot) {
+                std::string error;
+                if (!state.reveal_screenshot(entry.info.path, error)) {
+                    state.recent_status =
+                        error.empty() ? "Couldn't open the file manager." : error;
+                    state.recent_status_ok = false;
+                    state.recent_status_until = ImGui::GetTime() + 6.0;
+                }
+            }
+            ImGui::EndPopup();
+        }
+        if (hovered) {
+            ImGui::BeginTooltip();
+            ImGui::TextUnformatted(entry.info.filename.c_str());
+            if (entry.orig_w > 0)
+                ImGui::TextDisabled("%dx%d  ·  %s", entry.orig_w, entry.orig_h,
+                                    FormatFileSize(entry.info.size).c_str());
+            else
+                ImGui::TextDisabled("%s", FormatFileSize(entry.info.size).c_str());
+            if (!entry.info.display_datetime.empty())
+                ImGui::TextDisabled("%s", entry.info.display_datetime.c_str());
+            ImGui::TextDisabled("%s", entry.info.path.c_str());
+            ImGui::EndTooltip();
+        }
+
+        // Thumbnail, letterboxed into the image box.
+        if (entry.texture) {
+            const float aspect = entry.tex_h > 0
+                                     ? static_cast<float>(entry.tex_w) /
+                                           static_cast<float>(entry.tex_h)
+                                     : 16.0f / 9.0f;
+            float dispW = kRecentCellW, dispH = kRecentCellW / aspect;
+            if (dispH > kRecentImgH) {
+                dispH = kRecentImgH;
+                dispW = kRecentImgH * aspect;
+            }
+            const float offX = (kRecentCellW - dispW) * 0.5f;
+            const float offY = (kRecentImgH - dispH) * 0.5f;
+            ImGui::SetCursorPos(ImVec2(cellX + offX, origin.y + offY));
+            ImGui::Image(entry.texture, ImVec2(dispW, dispH));
+        } else {
+            const char *label = entry.failed ? "No preview" : "...";
+            if (!entry.failed) {
+                const int dots = static_cast<int>(now * 2.0) % 3 + 1;
+                label = dots == 1 ? "." : (dots == 2 ? ".." : "...");
+            }
+            const ImVec2 ts = ImGui::CalcTextSize(label);
+            dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                        ImVec2(cellMin.x + (kRecentCellW - ts.x) * 0.5f,
+                               cellMin.y + (kRecentImgH - ts.y) * 0.5f),
+                        placeholderU32, label);
+        }
+
+        // Caption: name, then capture time.
+        ImGui::SetCursorPos(ImVec2(cellX, origin.y + kRecentImgH + 2.0f));
+        const std::string name =
+            EllipsizeToWidth(RecentDisplayName(entry.info.filename), kRecentCellW - 4.0f);
+        ImGui::TextUnformatted(name.c_str());
+        ImGui::SetCursorPosX(cellX);
+        ImGui::TextDisabled("%s",
+                            entry.info.display_time.empty() ? "" : entry.info.display_time.c_str());
+        ImGui::PopID();
+    }
+    PopControls();
+
+    // Reserve the full content width even though only the visible
+    // cells were drawn, so the scrollbar range covers every entry.
+    ImGui::SetCursorPos(ImVec2(origin.x + static_cast<float>(count) * stride -
+                                   kRecentCellGap,
+                               origin.y));
+    ImGui::Dummy(ImVec2(kRecentCellW, cellH));
+
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+
+    // Footer: transient copy feedback, else the folder being shown.
+    if (state.recent_copy_pending) {
+        drawDisabledLine("Copying...");
+    } else if (!state.recent_status.empty() && now < state.recent_status_until) {
+        const ImVec4 color =
+            state.recent_status_ok
+                ? AccentAt(state, ImVec4(0.45f, 0.85f, 0.50f, 1.0f),
+                           ImVec4(0.15f, 0.50f, 0.20f, 1.0f), state.recent_status.c_str())
+                : AccentAt(state, ImVec4(1.0f, 0.45f, 0.40f, 1.0f),
+                           ImVec4(0.85f, 0.15f, 0.10f, 1.0f), state.recent_status.c_str());
+        ImGui::TextColored(color, "%s", state.recent_status.c_str());
+    } else {
+        std::string line = EllipsizeToWidth(effDir, ImGui::GetContentRegionAvail().x - 140.0f);
+        char suffix[64];
+        std::snprintf(suffix, sizeof(suffix), "  ·  %d recent", count);
+        line += suffix;
+        drawDisabledLine(line);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +771,10 @@ void ConfigUiState::InitFromSettings(const Settings &settings) {
     suppress_escape_close = false;
 }
 
+void ConfigUiState::ReleaseRecentTextures() {
+    for (auto &entry : recent_entries) DestroyEntryTexture(*this, entry);
+}
+
 Settings ConfigUiState::BuildSettings() const {
     Settings out = base; // preserves unknown keys
     out.hotkeys.clear();
@@ -294,6 +792,7 @@ Settings ConfigUiState::BuildSettings() const {
 void draw_config_ui(ConfigUiState &state, std::vector<GlassRect> &glass_rects) {
     glass_rects.clear();
     apply_glass_style();
+    PollRecentScreenshots(state); // worker results in; uploads bounded/frame
 
     // Resolve hotkey recording before any widget consumes the keys.
     // An Escape that cancels recording must not fall through to the
@@ -523,6 +1022,8 @@ void draw_config_ui(ConfigUiState &state, std::vector<GlassRect> &glass_rects) {
         PopControls();
     }
 
+    DrawRecentScreenshots(state);
+
     // Liquid-glass tuning, tucked under a collapsed tree node so the
     // common path stays short. Defaults: blur 25, refraction 8,
     // dispersion 0.63, tint 0 (see GlassStyle in config_file.hpp).
@@ -548,10 +1049,10 @@ void draw_config_ui(ConfigUiState &state, std::vector<GlassRect> &glass_rects) {
         drawSlider("Dispersion", &state.glass.dispersion, 0.0f, 2.0f, "%.2f");
         drawSlider("Tint", &state.glass.tint_alpha, 0.0f, 0.5f, "%.2f");
     }
-    // The platform resizes the window to this height (bottom-anchored
-    // at the tray) from the next frame on.
-    state.panel_height =
-        state.glass_open ? kPanelHeightExpanded : kPanelHeightCollapsed;
+    // panel_height is measured from the drawn content at the end of
+    // the frame (below), so expanded sections (glass sliders, the
+    // recent-screenshots strip) grow the window upward from the
+    // bottom anchor while the buttons keep their screen position.
 
     if (!state.status_error.empty()) {
         const ImVec4 color = AccentAt(state, ImVec4(1.0f, 0.45f, 0.40f, 1.0f),
@@ -604,6 +1105,12 @@ void draw_config_ui(ConfigUiState &state, std::vector<GlassRect> &glass_rects) {
         !state.suppress_escape_close &&
         ImGui::IsKeyPressed(ImGuiKey_Escape, false))
         state.request_close = true;
+
+    // Measure the content we just drew (cursor sits below the Cancel
+    // button) plus the window's bottom padding. The platform resizes
+    // to this height from the next frame on.
+    state.panel_height =
+        ImGui::GetCursorPosY() + ImGui::GetStyle().WindowPadding.y + 2.0f;
 
     glass_rects.push_back(GlassRect{ImGui::GetWindowPos(), ImGui::GetWindowSize(), 18.0f});
     ImGui::End();

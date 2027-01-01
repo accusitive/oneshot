@@ -2,8 +2,10 @@
 
 #include "config_file.hpp"
 #include "imgui.h"
+#include "recent_screenshots.hpp"
 
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -19,14 +21,13 @@ struct GlassRect {
 
 inline constexpr float kPanelMargin = 24.0f; // glass shadow room around the panel
 inline constexpr float kPanelWidth = 440.0f;
-// Panel heights for the collapsed / expanded "Liquid glass" section.
-// The platform window is resized (bottom-anchored) to match, so the
-// section's tree state lives in ConfigUiState::panel_height.
-inline constexpr float kPanelHeightCollapsed = 372.0f;
-// Collapsed + the glass section's measured content height (~92px of
-// sliders/header), so the buttons below it stay at the same screen
-// position whether the tree is open or closed.
-inline constexpr float kPanelHeightExpanded = 472.0f;
+// Initial panel heights (before the first frame's measured height
+// replaces them; see draw_config_ui). Collapsed assumes the recent-
+// screenshots strip open and the "Liquid glass" tree closed.
+inline constexpr float kPanelHeightCollapsed = 560.0f;
+// Collapsed + the glass sliders (~100px), so the buttons below stay
+// at the same screen position whether the tree is open or closed.
+inline constexpr float kPanelHeightExpanded = 660.0f;
 
 // Editable state for the one settings panel. Hotkey rows are fixed-size
 // char buffers because that is what ImGui::InputText edits in place.
@@ -69,8 +70,55 @@ struct ConfigUiState {
     // ImGui's own key state.
     std::function<bool(int)> key_down_async;
 
+    // Recent-screenshots panel services, supplied by the platform
+    // main. create/destroy_texture make GPU thumbnails from decoded
+    // RGBA (DX11 shader-resource views on Windows, GL textures on
+    // Linux) and are only ever called on the rendering thread, a
+    // bounded number per frame. copy_screenshot is handed to the
+    // worker thread (see RecentScreenshots::CopyFn), so it may do
+    // file I/O and decoding. reveal_screenshot shows the file in the
+    // OS file manager and is called from the UI thread.
+    std::function<ImTextureID(int, int, const void *)> create_texture;
+    std::function<void(ImTextureID)> destroy_texture;
+    RecentScreenshots::CopyFn copy_screenshot;
+    std::function<bool(const std::string &, std::string &)> reveal_screenshot;
+
+    // One row of the filmstrip. `pending_rgba` holds a decoded
+    // thumbnail waiting for its per-frame upload slot.
+    struct RecentEntry {
+        ScreenshotEntryInfo info;
+        ImTextureID texture = 0;
+        int orig_w = 0, orig_h = 0;
+        int tex_w = 0, tex_h = 0;
+        bool failed = false; // decode failed; show a placeholder tile
+        std::vector<uint8_t> pending_rgba;
+        int pending_w = 0, pending_h = 0;
+    };
+
+    RecentScreenshots recent; // worker-thread engine; never blocks us
+    std::vector<RecentEntry> recent_entries;
+    bool recent_open = true;
+    bool recent_scanned = false;   // at least one scan result applied
+    bool recent_dir_exists = false;
+    std::string recent_dir;        // directory recent_entries came from
+    double recent_last_scan = -1.0; // ImGui time of last applied scan
+    std::string recent_pending_dir; // save-dir text being debounced
+    double recent_pending_since = 0.0;
+    bool recent_scan_outstanding = false;
+    bool recent_reset_scroll = false;
+    int recent_visible_first = -1, recent_visible_last = -1;
+    float recent_scroll_target = -1.0f; // smooth-scroll destination
+    float recent_scroll_applied = -1.0f; // last scroll X we set/synced
+    bool recent_copy_pending = false;
+    std::string recent_status; // transient copy feedback under the strip
+    bool recent_status_ok = false;
+    double recent_status_until = 0.0;
+
     void InitFromSettings(const Settings &settings);
     Settings BuildSettings() const; // UI fields folded back into base
+    // Destroy every thumbnail texture. Call before the renderer's
+    // context/device goes away (the platform mains do this at exit).
+    void ReleaseRecentTextures();
 };
 
 // Draw the settings panel at the fixed position/size the platform

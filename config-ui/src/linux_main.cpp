@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -124,6 +125,109 @@ bool BrowseForFolder(std::string &io) {
         }
     }
     return false; // no dialog helper installed; the field is editable
+}
+
+// ---------------------------------------------------------------------------
+// Recent-screenshot helpers: clipboard copies go through the standard
+// external holders (wl-copy / xclip), detached so the selection
+// survives this short-lived window -- the same trick the daemon
+// avoids by staying resident. Copy runs on the worker thread, so
+// forking/waiting for the intermediate child here never blocks UI.
+
+// Is `name` an executable on PATH?
+bool FindOnPath(const std::string &name) {
+    if (name.find('/') != std::string::npos) return access(name.c_str(), X_OK) == 0;
+    const char *path = std::getenv("PATH");
+    if (!path) return false;
+    std::string rest = path;
+    for (;;) {
+        const size_t colon = rest.find(':');
+        std::string dir = rest.substr(0, colon);
+        if (dir.empty()) dir = ".";
+        if (access((dir + "/" + name).c_str(), X_OK) == 0) return true;
+        if (colon == std::string::npos) return false;
+        rest = rest.substr(colon + 1);
+    }
+}
+
+// Fork a detached helper: the grandchild (reparented to init) gets
+// stdin from `stdinFile` (or /dev/null) and execs argv[0]. The
+// intermediate child exits at once, so the parent only reaps that.
+bool SpawnDetached(const std::vector<std::string> &argv, const std::string &stdinFile) {
+    if (argv.empty()) return false;
+    const pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        if (setsid() < 0) _exit(127);
+        const pid_t pid2 = fork();
+        if (pid2 < 0) _exit(127);
+        if (pid2 > 0) _exit(0);
+        int fd = open(stdinFile.empty() ? "/dev/null" : stdinFile.c_str(),
+                      stdinFile.empty() ? O_WRONLY : O_RDONLY);
+        if (fd >= 0) {
+            dup2(fd, STDIN_FILENO);
+            close(fd);
+        }
+        const int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        std::vector<std::string> args = argv; // own the strings
+        std::vector<char *> ptrs;
+        for (auto &a : args) ptrs.push_back(a.data());
+        ptrs.push_back(nullptr);
+        execvp(ptrs[0], ptrs.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return true;
+}
+
+bool CopyPngToClipboard(const std::string &path, std::string &error) {
+    std::vector<std::vector<std::string>> attempts;
+    if (const char *wl = std::getenv("WAYLAND_DISPLAY"); wl && *wl)
+        attempts.push_back({"wl-copy", "--type", "image/png"});
+    if (const char *disp = std::getenv("DISPLAY"); disp && *disp)
+        attempts.push_back({"xclip", "-selection", "clipboard", "-t", "image/png"});
+    for (const auto &argv : attempts) {
+        if (FindOnPath(argv[0]) && SpawnDetached(argv, path)) return true;
+    }
+    error = "Install wl-clipboard or xclip to copy images.";
+    return false;
+}
+
+bool RevealInFileManager(const std::string &path, std::string &error) {
+    std::string dir = ".";
+    const size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos) dir = slash == 0 ? "/" : path.substr(0, slash);
+    if (FindOnPath("xdg-open") && SpawnDetached({"xdg-open", dir}, "")) return true;
+    error = "Couldn't open the file manager.";
+    return false;
+}
+
+// GL thumbnails: ImGui's OpenGL backend takes the texture name as
+// its id (cast through uintptr_t, the unsigned-integer handle idiom).
+ImTextureID CreateThumbTexture(int w, int h, const void *rgba) {
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    if (!tex) return 0;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return reinterpret_cast<ImTextureID>(static_cast<uintptr_t>(tex));
+}
+
+void DestroyThumbTexture(ImTextureID id) {
+    const GLuint tex = static_cast<GLuint>(reinterpret_cast<uintptr_t>(id));
+    if (tex) glDeleteTextures(1, &tex);
 }
 
 // ImGuiKey -> GLFW key code, for the glfwGetKey fallback in the
@@ -300,6 +404,19 @@ int main(int argc, char **argv) {
         return glfwKey != GLFW_KEY_UNKNOWN &&
                glfwGetKey(window, glfwKey) == GLFW_PRESS;
     };
+    // Recent-screenshots services: GL textures on the UI thread,
+    // clipboard/file-manager helpers detached from the worker.
+    ui.create_texture = [](int w, int h, const void *rgba) {
+        return CreateThumbTexture(w, h, rgba);
+    };
+    ui.destroy_texture = [](ImTextureID id) { DestroyThumbTexture(id); };
+    ui.copy_screenshot = [](const std::string &p, std::string &error) {
+        return CopyPngToClipboard(p, error);
+    };
+    ui.recent.SetCopyFn(ui.copy_screenshot);
+    ui.reveal_screenshot = [](const std::string &p, std::string &error) {
+        return RevealInFileManager(p, error);
+    };
 
     std::vector<GlassRect> glassRects;
     long frames = 0;
@@ -351,6 +468,8 @@ int main(int argc, char **argv) {
         if (frameLimit > 0 && ++frames >= frameLimit) break;
     }
 
+    ui.recent.Stop(); // join the worker before its callbacks die
+    ui.ReleaseRecentTextures();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();

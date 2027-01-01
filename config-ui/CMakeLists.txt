@@ -66,6 +66,7 @@ if(WIN32)
     add_executable(oneshot-config WIN32
         src/windows_main.cpp
         src/ui_config.cpp
+        src/recent_screenshots.cpp
         src/config_file.cpp
         ${IMGUI_CORE_SOURCES}
         ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
@@ -129,6 +130,7 @@ else()
     add_executable(oneshot-config
         src/linux_main.cpp
         src/ui_config.cpp
+        src/recent_screenshots.cpp
         src/config_file.cpp
         ${IMGUI_CORE_SOURCES}
         ${IMGUI_DIR}/backends/imgui_impl_glfw.cpp

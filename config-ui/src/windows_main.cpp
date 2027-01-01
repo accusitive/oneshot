@@ -43,7 +43,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "imgui.h"
@@ -994,6 +996,142 @@ bool BrowseForFolder(HWND hwnd, std::string &io) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Recent-screenshot thumbnails: GPU textures uploaded on the UI
+// thread from worker-decoded RGBA. ImGui's DX11 backend takes the
+// shader-resource view as its texture id; the texture itself is kept
+// alive in a map keyed by that view until destroy.
+
+std::unordered_map<ID3D11ShaderResourceView *, ComPtr<ID3D11Texture2D>> g_thumbTextures;
+
+ImTextureID CreateThumbTexture(int w, int h, const void *rgba) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(w);
+    desc.Height = static_cast<UINT>(h);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{rgba, static_cast<UINT>(w) * 4, 0};
+    ComPtr<ID3D11Texture2D> tex;
+    if (FAILED(g_app.device->CreateTexture2D(&desc, &init, &tex))) return 0;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (FAILED(g_app.device->CreateShaderResourceView(tex.Get(), nullptr, &srv)))
+        return 0;
+    ID3D11ShaderResourceView *raw = srv.Detach();
+    g_thumbTextures[raw] = tex;
+    return static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(raw));
+}
+
+void DestroyThumbTexture(ImTextureID id) {
+    auto *srv = reinterpret_cast<ID3D11ShaderResourceView *>(
+        static_cast<uintptr_t>(id));
+    if (!srv) return;
+    g_thumbTextures.erase(srv); // releases the texture
+    srv->Release();
+}
+
+// Worker-thread clipboard copy: decode the PNG, build a bottom-up
+// CF_DIB (the format every paste target understands) plus the raw
+// bytes under the registered "PNG" format, then hand both to the
+// system clipboard (which owns the memory after a successful set).
+bool CopyPngToClipboard(const std::string &path, std::string &error) {
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+    if (!DecodePngFileToRgba(path, w, h, rgba, error)) return false;
+
+    const size_t stride = static_cast<size_t>(w) * 4;
+    const size_t dibSize = sizeof(BITMAPINFOHEADER) + stride * static_cast<size_t>(h);
+    HGLOBAL hDib = GlobalAlloc(GMEM_MOVEABLE, dibSize);
+    if (!hDib) {
+        error = "Couldn't allocate the clipboard image.";
+        return false;
+    }
+    {
+        auto *bih = static_cast<BITMAPINFOHEADER *>(GlobalLock(hDib));
+        if (!bih) {
+            GlobalFree(hDib);
+            error = "Couldn't allocate the clipboard image.";
+            return false;
+        }
+        std::memset(bih, 0, sizeof(BITMAPINFOHEADER));
+        bih->biSize = sizeof(BITMAPINFOHEADER);
+        bih->biWidth = w;
+        bih->biHeight = h; // positive: bottom-up rows, the classic CF_DIB layout
+        bih->biPlanes = 1;
+        bih->biBitCount = 32;
+        bih->biCompression = BI_RGB;
+        bih->biSizeImage = static_cast<DWORD>(stride * static_cast<size_t>(h));
+        uint8_t *dst = reinterpret_cast<uint8_t *>(bih + 1);
+        for (int y = 0; y < h; y++) {
+            const uint8_t *srcRow = &rgba[static_cast<size_t>(y) * stride];
+            uint8_t *dstRow = dst + static_cast<size_t>(h - 1 - y) * stride;
+            for (int x = 0; x < w; x++) {
+                dstRow[x * 4 + 0] = srcRow[x * 4 + 2]; // B
+                dstRow[x * 4 + 1] = srcRow[x * 4 + 1]; // G
+                dstRow[x * 4 + 2] = srcRow[x * 4 + 0]; // R
+                dstRow[x * 4 + 3] = 255;
+            }
+        }
+        GlobalUnlock(hDib);
+    }
+
+    HGLOBAL hPng = nullptr;
+    const UINT pngFormat = RegisterClipboardFormatW(L"PNG");
+    if (pngFormat) {
+        std::ifstream in(path, std::ios::binary);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+        hPng = bytes.empty() ? nullptr : GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+        if (hPng) {
+            void *dst = GlobalLock(hPng);
+            if (dst) {
+                std::memcpy(dst, bytes.data(), bytes.size());
+                GlobalUnlock(hPng);
+            } else {
+                GlobalFree(hPng);
+                hPng = nullptr;
+            }
+        }
+    }
+
+    bool opened = false;
+    for (int attempt = 0; attempt < 20 && !opened; attempt++) {
+        opened = OpenClipboard(nullptr) != FALSE;
+        if (!opened) Sleep(10); // another app holds the clipboard briefly
+    }
+    bool ok = false;
+    if (opened) {
+        EmptyClipboard();
+        if (SetClipboardData(CF_DIB, hDib)) {
+            ok = true; // system owns hDib now
+            hDib = nullptr;
+            if (pngFormat && hPng && !SetClipboardData(pngFormat, hPng)) {
+                GlobalFree(hPng); // PNG is a bonus; DIB alone is fine
+                hPng = nullptr;
+            }
+        }
+        CloseClipboard();
+    }
+    if (hDib) GlobalFree(hDib);
+    if (hPng) GlobalFree(hPng);
+    if (!ok) error = "Couldn't copy the image to the clipboard.";
+    return ok;
+}
+
+bool RevealInExplorer(const std::string &path, std::string &error) {
+    const std::wstring args = L"/select,\"" + Widen(path) + L"\"";
+    const HINSTANCE rc = ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(),
+                                       nullptr, SW_SHOWDEFAULT);
+    if (reinterpret_cast<INT_PTR>(rc) <= 32) {
+        error = "Couldn't open Explorer.";
+        return false;
+    }
+    return true;
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return TRUE;
     switch (msg) {
@@ -1162,6 +1300,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         return vk != 0 && (GetAsyncKeyState(vk) & 0x8000) != 0;
     };
+    // Recent-screenshots services: textures here on the UI thread,
+    // clipboard preparation on the worker thread (CopyPngToClipboard
+    // does its own decode + clipboard calls).
+    ui.create_texture = [](int w, int h, const void *rgba) {
+        return CreateThumbTexture(w, h, rgba);
+    };
+    ui.destroy_texture = [](ImTextureID id) { DestroyThumbTexture(id); };
+    ui.copy_screenshot = [](const std::string &p, std::string &error) {
+        return CopyPngToClipboard(p, error);
+    };
+    ui.recent.SetCopyFn(ui.copy_screenshot);
+    ui.reveal_screenshot = [](const std::string &p, std::string &error) {
+        return RevealInExplorer(p, error);
+    };
 
     // Seed the clean desktop texture while hidden, then show the window.
     g_app.SeedCleanDesktop();
@@ -1271,6 +1423,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     g_app.EndBackdropSample(); // unmap the last reused sample, if any
+    ui.recent.Stop();          // join the worker before its callbacks die
+    ui.ReleaseRecentTextures();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
