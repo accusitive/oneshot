@@ -1,6 +1,6 @@
 [package]
 name = "oneshot"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Extremely lightweight screenshot daemon: global hotkey -> fullscreen crop overlay -> clipboard or PNG"
 license = "MIT"
