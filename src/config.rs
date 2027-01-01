@@ -155,9 +155,10 @@ pub fn parse_args<I: Iterator<Item = String>>(args: I) -> ParseResult {
 // Persisted configuration (the file the Configure… dialog writes).
 //
 // Deliberately a flat `key = value` text format with `#` comments — no
-// sections, no quoting — so both this daemon and the small C++ config
-// editor can read/write it without a TOML dependency anywhere. Unknown
-// keys are ignored here and preserved verbatim by the editor.
+// sections, no quoting — so both this daemon and the Rust config
+// editor (config-ui) can read/write it without a TOML dependency
+// anywhere. Unknown keys are ignored here and preserved verbatim by
+// the editor.
 //
 // Keys:
 //   hotkey = <spec>            repeatable, same syntax as --key

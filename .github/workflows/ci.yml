@@ -15,9 +15,9 @@ concurrency:
 
 jobs:
   # The Windows binaries are cross-compiled on a Linux runner
-  # (cargo windows-gnu target + clang/MinGW config GUI + Inno Setup
-  # under Wine, all via packaging/windows/build.sh) — much faster
-  # than booting a Windows VM. build.ps1 remains the native-Windows
+  # (cargo windows-gnu target for both exes + Inno Setup under
+  # Wine, all via packaging/windows/build.sh) — much faster than
+  # booting a Windows VM. build.ps1 remains the native-Windows
   # equivalent for local builds. Tests/clippy run in the Linux job.
   windows-cross:
     name: Windows exe (cross-compiled on Linux)
@@ -34,7 +34,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            clang ninja-build lld g++-mingw-w64-x86-64 wine64 xvfb
+            g++-mingw-w64-x86-64 wine64 xvfb
 
       - name: Cross-build exe + installer
         run: bash packaging/windows/build.sh
@@ -67,10 +67,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Test
-        run: cargo test --release
+        run: cargo test --release --workspace
 
       - name: Clippy (informational)
-        run: cargo clippy --all-targets
+        run: cargo clippy --workspace --all-targets
 
       - name: Build + CLI smoke
         run: |
@@ -82,18 +82,12 @@ jobs:
             echo "expected failure without DISPLAY" >&2; exit 1
           fi
 
-      - name: Build config GUI (Linux, clang)
+      - name: Build config GUI (Linux, cargo)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq \
-            clang ninja-build \
-            libx11-dev libgl-dev libxrandr-dev libxinerama-dev \
-            libxcursor-dev libxi-dev
-          cmake -S config-ui -B target/config-ui-linux -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-          cmake --build target/config-ui-linux
-          test -x target/config-ui-linux/bin/oneshot-config
+          sudo apt-get install -y -qq g++
+          cargo build --release -p oneshot-config
+          test -x target/release/oneshot-config
 
       # No synthetic-input end-to-end here: driving the daemon's
       # grab/overlay/clipboard flow needs fake key/pointer events
@@ -110,5 +104,5 @@ jobs:
           export DISPLAY=:99
           Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp & XVFB=$!
           sleep 1
-          ./target/config-ui-linux/bin/oneshot-config --frames=5
+          ./target/release/oneshot-config --frames=5
           kill $XVFB

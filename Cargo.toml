@@ -1,6 +1,12 @@
+[workspace]
+members = ["config-ui"]
+# `cargo build --release` builds just the daemon (the historic
+# contract); the settings window is `-p oneshot-config`.
+default-members = ["."]
+
 [package]
 name = "oneshot"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 description = "Extremely lightweight screenshot daemon: global hotkey -> fullscreen crop overlay -> clipboard or PNG"
 license = "MIT"

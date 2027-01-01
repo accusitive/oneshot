@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Cross-build the Windows release binaries from a Linux host, the
 # counterpart of packaging/windows/build.ps1 (which builds natively
-# on Windows): cargo cross-compiles oneshot.exe for
-# x86_64-pc-windows-gnu, CMake/clang cross-compiles
-# oneshot-config.exe (see config-ui/cmake/windows-gnu.toolchain.cmake),
-# and Inno Setup — run under Wine — compiles the installer.
+# on Windows): cargo cross-compiles both oneshot.exe and
+# oneshot-config.exe for x86_64-pc-windows-gnu, and Inno Setup —
+# run under Wine — compiles the installer. (The Dear ImGui C++
+# core is compiled by imgui-sys's build script with the MinGW
+# C++ compiler, like everything else.)
 #
 # Outputs (same layout build.ps1 produces):
 #   target/release/oneshot.exe
@@ -12,13 +13,15 @@
 #   target/installer/oneshot-setup.exe
 #
 # Requirements: cargo (rustup target x86_64-pc-windows-gnu is added
-# automatically when rustup is present), clang, ninja, lld, a
-# MinGW-w64 sysroot, and — unless --skip-installer — wine, curl,
-# and either a DISPLAY or xvfb-run. Inno Setup 6.4.1 is downloaded
-# once (pinned URL) into a Wine prefix under target/.
+# automatically when rustup is present), a MinGW-w64 cross compiler
+# (x86_64-w64-mingw32-gcc/g++ on PATH), and — unless
+# --skip-installer — wine, curl, and either a DISPLAY or xvfb-run.
+# Inno Setup 6.4.1 is downloaded once (pinned URL) into a Wine
+# prefix under target/.
 #
 # Options:
-#   --skip-cargo-build   reuse target/x86_64-pc-windows-gnu/release/oneshot.exe
+#   --skip-cargo-build   reuse the exes already built under
+#                        target/x86_64-pc-windows-gnu/release/
 #   --skip-installer     build only the two exes
 
 set -euo pipefail
@@ -54,13 +57,11 @@ if ! $skip_cargo_build; then
 fi
 cp target/x86_64-pc-windows-gnu/release/oneshot.exe target/release/oneshot.exe
 
-# --- config GUI (CMake + clang, windows-gnu cross) -------------------------
-cmake -S config-ui -B target/config-ui-cross -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" \
-    --toolchain "$root/config-ui/cmake/windows-gnu.toolchain.cmake"
-cmake --build target/config-ui-cross
-cp target/config-ui-cross/bin/oneshot-config.exe target/release/oneshot-config.exe
+# --- config GUI (cargo, windows-gnu cross) ---------------------------------
+if ! $skip_cargo_build; then
+    cargo build --release --locked -p oneshot-config --target x86_64-pc-windows-gnu
+fi
+cp target/x86_64-pc-windows-gnu/release/oneshot-config.exe target/release/oneshot-config.exe
 
 ls -lh target/release/oneshot.exe target/release/oneshot-config.exe
 

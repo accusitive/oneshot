@@ -7,10 +7,10 @@ name: Release
 # latest.json (what the in-app updater polls).
 #
 # Everything is cross-compiled on an Ubuntu runner (cargo
-# windows-gnu target + clang/MinGW config GUI, Inno Setup under
-# Wine — see packaging/windows/build.sh, the same entry point CI
-# uses). packaging/windows/build.ps1 is the native-Windows
-# equivalent for local builds.
+# windows-gnu target for both exes, Inno Setup under Wine — see
+# packaging/windows/build.sh, the same entry point CI uses).
+# packaging/windows/build.ps1 is the native-Windows equivalent
+# for local builds.
 
 on:
   push:
@@ -46,13 +46,13 @@ jobs:
           targets: x86_64-pc-windows-gnu
 
       - name: Test
-        run: cargo test --release
+        run: cargo test --release --workspace
 
       - name: Install cross toolchain + Wine
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            clang ninja-build lld g++-mingw-w64-x86-64 wine64 xvfb
+            g++-mingw-w64-x86-64 wine64 xvfb
 
       - name: Cross-build exe + installer
         run: bash packaging/windows/build.sh

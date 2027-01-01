@@ -1,7 +1,8 @@
 # Maintainer: oneshot contributors
 #
 # Arch package for oneshot (daemon + oneshot-config GUI), built from
-# source with clang. Two ways to build it:
+# source with cargo (the GUI's Dear ImGui core is compiled from the
+# imgui crate's bundled sources). Two ways to build it:
 #
 #   1. From this checkout (recommended while developing):
 #        cd packaging/arch && makepkg -si
@@ -15,40 +16,31 @@
 #      from a directory that is NOT inside the checkout (so the
 #      upstream source line is recorded).
 #
-# ImGui and GLFW are pinned, checksummed tarballs (no git clones at
-# CMake time); the Rust crates are fetched by cargo during build(),
-# as with most Rust AUR packages.
+# All Rust crates (including imgui-sys's bundled Dear ImGui
+# sources) are fetched by cargo during build(), as with most Rust
+# AUR packages.
 
 pkgname=oneshot
-pkgver=0.4.2 # keep in sync with Cargo.toml
+pkgver=0.5.0 # keep in sync with Cargo.toml
 pkgrel=1
 pkgdesc="Lightweight screenshot daemon (global hotkey -> crop overlay -> clipboard/PNG) with oneshot-config GUI"
 arch=('x86_64')
 url="https://github.com/accusitive/oneshot"
 license=('MIT')
 depends=('glibc' 'gcc-libs' 'libx11' 'libglvnd')
-makedepends=('cargo' 'rust' 'clang' 'cmake' 'ninja' 'git')
+makedepends=('cargo' 'rust' 'git')
 optdepends=('zenity: save-file dialog for Ctrl+S'
             'kdialog: save-file dialog for Ctrl+S (fallback)')
-
-_glfw_ver=3.4
-_imgui_ver=1.91.9b
 
 if [[ -f "$startdir/../../Cargo.toml" ]]; then
     # In-checkout build: build the checkout this PKGBUILD lives in.
     _checkout="$(cd "$startdir/../.." && pwd)"
-    source=("https://github.com/glfw/glfw/archive/refs/tags/$_glfw_ver.tar.gz"
-            "https://github.com/ocornut/imgui/archive/refs/tags/v$_imgui_ver.tar.gz")
-    sha256sums=('c038d34200234d071fae9345bc455e4a8f2f544ab60150765d7704e08f3dac01'
-                '8e1bbc76c71d74fef2fb85db7e7ca8eba13d6a86623c54992b60162db554ffdb')
+    source=()
+    sha256sums=()
 else
     _checkout="$srcdir/oneshot"
-    source=("git+https://github.com/accusitive/oneshot.git#tag=v$pkgver"
-            "https://github.com/glfw/glfw/archive/refs/tags/$_glfw_ver.tar.gz"
-            "https://github.com/ocornut/imgui/archive/refs/tags/v$_imgui_ver.tar.gz")
-    sha256sums=('SKIP'
-                'c038d34200234d071fae9345bc455e4a8f2f544ab60150765d7704e08f3dac01'
-                '8e1bbc76c71d74fef2fb85db7e7ca8eba13d6a86623c54992b60162db554ffdb')
+    source=("git+https://github.com/accusitive/oneshot.git#tag=v$pkgver")
+    sha256sums=('SKIP')
 fi
 
 build() {
@@ -66,18 +58,11 @@ build() {
         -cf - -C "$_checkout" . | tar -xf - -C "$_src"
     cd "$_src"
 
-    # Daemon (pure-Rust x11rb: no X libraries needed to link).
+    # Daemon + config GUI (pure-Rust x11rb: no X libraries needed
+    # to link; Dear ImGui compiles from the imgui crate).
     export CARGO_TARGET_DIR="$srcdir/cargo-target"
     cargo build --release --locked
-
-    # Config GUI (clang on Linux too; vendored ImGui/GLFW sources).
-    cmake -S config-ui -B "$srcdir/config-build" -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_C_COMPILER=clang \
-        -DCMAKE_CXX_COMPILER=clang++ \
-        -DONESHOT_IMGUI_SOURCE_DIR="$srcdir/imgui-$_imgui_ver" \
-        -DONESHOT_GLFW_SOURCE_DIR="$srcdir/glfw-$_glfw_ver"
-    cmake --build "$srcdir/config-build"
+    cargo build --release --locked -p oneshot-config
 }
 
 package() {
@@ -87,7 +72,8 @@ package() {
 
     install -Dm755 "$srcdir/cargo-target/release/oneshot" \
         "$pkgdir/usr/bin/oneshot"
-    cmake --install "$srcdir/config-build" --prefix "$pkgdir/usr"
+    install -Dm755 "$srcdir/cargo-target/release/oneshot-config" \
+        "$pkgdir/usr/bin/oneshot-config"
 
     install -Dm644 packaging/systemd/oneshot.service \
         "$pkgdir/usr/lib/systemd/user/oneshot.service"

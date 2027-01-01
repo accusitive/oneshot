@@ -74,7 +74,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::{Config, Hotkey, Key};
+use oneshot::config::{Config, Hotkey, Key};
 use crate::frame::Frame;
 
 const WM_USER: u32 = 0x0400;
@@ -1129,7 +1129,7 @@ fn launch_configure(anchor: POINT) {
 /// file, and if no new hotkey registers the previous set is restored.
 fn reload_config(hwnd: HWND) {
     let st = state();
-    let file = crate::config::load_persisted();
+    let file = oneshot::config::load_persisted();
 
     let save_dir = st
         .cfg

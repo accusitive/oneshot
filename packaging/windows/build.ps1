@@ -7,14 +7,13 @@
   (e.g. `winget install JRSoftware.InnoSetup` or `choco install innosetup`);
   set $env:ISCC_PATH to override the ISCC.exe location. Output:
   target\installer\oneshot-setup.exe (plus its SHA-256 on the console).
-  Also builds config-ui\ (the separate C++ oneshot-config.exe launched
-  from the tray's Configure... item; needs CMake, and clang-cl + Ninja
-  when available — the default MSVC generator is the fallback) into
-  target\release\ next to the daemon.
+  Also builds oneshot-config.exe (the Rust settings window launched
+  from the tray's Configure... item, `cargo build -p oneshot-config`)
+  into target\release\ next to the daemon.
 
 .PARAMETER SkipCargoBuild
   Reuse target\release\oneshot.exe instead of running cargo build --release
-  (the config-ui binary is likewise reused when it is already built).
+  (the oneshot-config binary is likewise reused when it is already built).
 #>
 param([switch]$SkipCargoBuild)
 
@@ -35,43 +34,15 @@ try {
         throw "target\release\oneshot.exe not found (run without -SkipCargoBuild)"
     }
 
-    # Configure... UI: a separate C++ binary sitting next to the daemon.
+    # Configure... UI: the oneshot-config cargo package, built next
+    # to the daemon (cargo puts it in target\release\ directly).
     $configExe = "$root\target\release\oneshot-config.exe"
     if (-not ($SkipCargoBuild -and (Test-Path $configExe))) {
-        if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
-            throw "cmake not found; required to build config-ui\oneshot-config.exe (or install CMake and retry)."
-        }
-        # clang everywhere is preferred: Ninja + clang-cl when present,
-        # else the default (Visual Studio/MSVC) generator as before.
-        $useClang = (Get-Command clang-cl -ErrorAction SilentlyContinue) -and
-                    (Get-Command ninja -ErrorAction SilentlyContinue)
-        if ($useClang) {
-            cmake -S "$root\config-ui" -B "$root\target\config-ui" -G Ninja `
-                -DCMAKE_BUILD_TYPE=Release `
-                -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
-        } else {
-            Write-Warning "clang-cl and/or ninja not found; building config-ui with the default MSVC generator instead (install LLVM to use clang)."
-            cmake -S "$root\config-ui" -B "$root\target\config-ui"
-        }
-        if ($LASTEXITCODE -ne 0) { throw "cmake configure for config-ui failed" }
-        # Force a fresh link so a stale exe from an earlier build (or a
-        # different generator) can never be packaged. Single-config
-        # generators (Ninja) put the exe in bin\, multi-config ones
-        # (Visual Studio) in bin\<Config>\.
-        $builtConfigExe = "$root\target\config-ui\bin\oneshot-config.exe"
-        $builtConfigExeRelease = "$root\target\config-ui\bin\Release\oneshot-config.exe"
-        Remove-Item $builtConfigExe, $builtConfigExeRelease -Force -ErrorAction SilentlyContinue
-        if ($useClang) {
-            cmake --build "$root\target\config-ui"
-        } else {
-            cmake --build "$root\target\config-ui" --config Release
-        }
-        if ($LASTEXITCODE -ne 0) { throw "config-ui build failed" }
-        if (-not (Test-Path $builtConfigExe)) { $builtConfigExe = $builtConfigExeRelease }
-        Copy-Item $builtConfigExe $configExe -Force
+        cargo build --release -p oneshot-config
+        if ($LASTEXITCODE -ne 0) { throw "cargo build -p oneshot-config failed" }
     }
     if (-not (Test-Path $configExe)) {
-        throw "target\release\oneshot-config.exe not found after config-ui build"
+        throw "target\release\oneshot-config.exe not found after cargo build"
     }
 
     $iscc = $null

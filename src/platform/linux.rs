@@ -43,7 +43,7 @@ use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
-use crate::config::{Config, Hotkey, Key};
+use oneshot::config::{Config, Hotkey, Key};
 use crate::frame::Frame;
 
 const CURRENT_TIME: Timestamp = 0;
@@ -1150,8 +1150,8 @@ fn register_hotkeys(
 /// file and sending the same signal does the same thing.
 fn reload_config(d: &mut Daemon) {
     let mut cfg = d.base_config.clone();
-    let persisted = crate::config::load_persisted();
-    crate::config::merge_persisted(&mut cfg, &persisted, false);
+    let persisted = oneshot::config::load_persisted();
+    oneshot::config::merge_persisted(&mut cfg, &persisted, false);
     for (kc, m) in d.grabs.drain(..) {
         let root = d.root;
         let _ = d.conn.ungrab_key(kc, root, m);

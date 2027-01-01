@@ -146,7 +146,7 @@ cd packaging/arch
 makepkg -si
 ```
 
-This builds the daemon and `oneshot-config` from source with clang
+This builds the daemon and `oneshot-config` from source with cargo
 and installs `/usr/bin/oneshot`, `/usr/bin/oneshot-config`, a systemd
 user unit (`/usr/lib/systemd/user/oneshot.service`), a desktop entry,
 and the icon. The in-tree `PKGBUILD` builds the checkout it lives in
@@ -156,30 +156,27 @@ autostart with `systemctl --user enable oneshot` — or the GUI's
 "Start on login" checkbox, which does the same thing. Other distros
 are not packaged; build from source as above.
 
-The config GUI also builds standalone with clang (`cmake`, `ninja`,
-X11 and OpenGL headers required for GLFW):
+The config GUI is a Rust binary in the same cargo workspace
+(`config-ui/`, Dear ImGui over winit + OpenGL; a C++ compiler is
+needed only to compile ImGui's own sources via the `imgui` crate):
 
 ```sh
-cmake -S config-ui -B target/config-ui -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release
-cmake --build target/config-ui
-target/config-ui/bin/oneshot-config
+cargo build --release -p oneshot-config
+target/release/oneshot-config
 ```
 
 ### Windows
 
 For end users, the installer above. From source, `cargo build --release`
-produces just the daemon; the Configure… window is a separate C++ binary
-under `config-ui\` (CMake, adapted from the sibling `../imguiglass`
-proof of concept). CMake builds it with clang on every platform —
-`clang-cl` + Ninja on Windows when available (the VS/MSVC generator
-is the fallback; `packaging\windows\build.ps1` picks automatically):
+produces just the daemon; the Configure… window is the separate
+`oneshot-config` cargo package under `config-ui\` (pure Rust over
+winit, with a hand-written D3D11 renderer and DXGI glass backdrop —
+the only C++ left anywhere is Dear ImGui itself, compiled by the
+`imgui` crate):
 
 ```powershell
-cd config-ui
-cmake --preset native
-cmake --build --preset native
-copy ..\target\config-ui\native\bin\oneshot-config.exe ..\target\release\
+cargo build --release -p oneshot-config
+# → target\release\oneshot-config.exe
 ```
 
 `packaging\windows\build.ps1` runs both builds. The same build plus
@@ -197,39 +194,29 @@ run under Xvfb. (No synthetic-input end-to-end in CI: fake events
 that trigger passive grabs differ too much across distro xdotool
 versions to be reliable there; that flow is exercised locally.)
 The Windows binaries are cross-compiled there too (`cargo`
-windows-gnu target + clang/MinGW config GUI + Inno Setup under
-Wine, all via `packaging/windows/build.sh`) and smoke-tested under
+windows-gnu target for both exes + Inno Setup under Wine, all via
+`packaging/windows/build.sh`) and smoke-tested under
 Wine — no Windows VM needed. The release workflow
 (`.github/workflows/release.yml`) publishes from a tag the same way.
 
-### Cross-building the config GUI
+### Cross-building
 
-Both directions go through the toolchain files in
-`config-ui/cmake/` (presets are in `config-ui/CMakePresets.json`;
-run the commands from inside `config-ui\`):
+Both binaries cross-compile through cargo's standard windows-gnu
+target (needs rustup's `x86_64-pc-windows-gnu` target and a
+MinGW-w64 `gcc`/`g++` on PATH — on Linux: the `g++-mingw-w64-x86-64`
+package; `packaging/windows/build.sh` does the whole release):
 
-- **Windows exe from Linux** (needs clang, lld, and a MinGW-w64
-  sysroot — Arch: the `mingw-w64-*` packages):
+```sh
+rustup target add x86_64-pc-windows-gnu
+cargo build --release -p oneshot-config --target x86_64-pc-windows-gnu
+# → target/x86_64-pc-windows-gnu/release/oneshot-config.exe
+```
 
-  ```sh
-  cmake --preset cross-windows-gnu
-  cmake --build --preset cross-windows-gnu
-  # → target/config-ui/cross-windows-gnu/bin/oneshoot-config.exe
-  #   (GUI subsystem, statically linked runtime: no MinGW/MSVC DLLs)
-  ```
-
-- **Linux binary from Windows** (needs the GNU-driver `clang++` from
-  the LLVM Windows install and a Linux sysroot — e.g. an extracted
-  Arch bootstrap tarball — pointed to by `LINUX_SYSROOT`):
-
-  ```powershell
-  $env:LINUX_SYSROOT = "C:\sysroot"
-  cmake --preset cross-linux-gnu
-  cmake --build --preset cross-linux-gnu
-  ```
-
-  The binary links the sysroot's glibc/libX11/libGL, so a current
-  Arch sysroot produces a binary needing a comparably current glibc.
+For a Linux binary from another host, use the equivalent
+`--target x86_64-unknown-linux-gnu` cargo build with a suitable
+linker/sysroot configured for that target (the GUI loads libGL,
+libEGL, and libX11 at runtime via dlopen, so no X/GL development
+headers are needed at build time).
 
 Or just run `target\release\oneshot.exe`; it appears in the tray. For
 autostart without the installer, put a shortcut in `shell:startup`.

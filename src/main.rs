@@ -1,6 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod config;
 mod frame;
 mod platform;
 mod png;
@@ -12,26 +11,26 @@ fn main() {
 }
 
 fn real_main() -> i32 {
-    match config::parse_args(std::env::args().skip(1)) {
-        config::ParseResult::Help => {
+    match oneshot::config::parse_args(std::env::args().skip(1)) {
+        oneshot::config::ParseResult::Help => {
             platform::attach_parent_console();
-            print!("{}", config::USAGE);
+            print!("{}", oneshot::config::USAGE);
             0
         }
-        config::ParseResult::Version => {
+        oneshot::config::ParseResult::Version => {
             platform::attach_parent_console();
             println!("oneshot {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        config::ParseResult::Error(msg) => {
+        oneshot::config::ParseResult::Error(msg) => {
             platform::attach_parent_console();
             eprint!("{msg}");
             2
         }
-        config::ParseResult::CheckUpdate => {
+        oneshot::config::ParseResult::CheckUpdate => {
             platform::attach_parent_console();
             update::cli_check()
         }
-        config::ParseResult::Run(cfg) => platform::run(cfg),
+        oneshot::config::ParseResult::Run(cfg) => platform::run(cfg),
     }
 }

@@ -20,7 +20,7 @@ pub fn local_now() -> (i32, u32, u32, u32, u32, u32) {
     crate::frame::utc_now()
 }
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn run(_config: crate::config::Config) -> i32 {
+pub fn run(_config: oneshot::config::Config) -> i32 {
     eprintln!("oneshot: this platform is not supported yet (Windows and X11/Linux are the initial targets)");
     1
 }
