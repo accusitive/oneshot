@@ -192,9 +192,10 @@ JRSoftware.InnoSetup`) produces `target\installer\oneshot-setup.exe`:
 ```
 
 Every push runs CI (`.github/workflows/ci.yml`) on Linux runners:
-tests, a release build, and an Xvfb end-to-end smoke test (hotkey →
-drag → clipboard PNG, Ctrl+S fallback save, Esc cancel) via
-`xdotool`/`xclip`, plus the config GUI build + `--frames` smoke run.
+tests, a release build, and the config GUI build + `--frames` smoke
+run under Xvfb. (No synthetic-input end-to-end in CI: fake events
+that trigger passive grabs differ too much across distro xdotool
+versions to be reliable there; that flow is exercised locally.)
 The Windows binaries are cross-compiled there too (`cargo`
 windows-gnu target + clang/MinGW config GUI + Inno Setup under
 Wine, all via `packaging/windows/build.sh`) and smoke-tested under
