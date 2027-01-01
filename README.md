@@ -158,7 +158,9 @@ are not packaged; build from source as above.
 
 The config GUI is a Rust binary in the same cargo workspace
 (`config-ui/`, Dear ImGui over winit + OpenGL; a C++ compiler is
-needed only to compile ImGui's own sources via the `imgui` crate):
+needed only to compile ImGui's own sources via the `imgui` crate.
+At runtime it dlopens OpenGL/EGL, X11, and libxkbcommon-x11 —
+normal desktop packages, no development headers needed):
 
 ```sh
 cargo build --release -p oneshot-config

@@ -18,7 +18,10 @@ fn main() {
         .set("ProductName", "oneshot-config")
         .set("OriginalFilename", "oneshot-config.exe");
     if let Err(e) = res.compile() {
-        panic!("winres: {e}");
+        // The icon is cosmetic: when cross-compiling without a
+        // windres on PATH, warn and continue rather than fail the
+        // build (native Windows builds still embed it).
+        println!("cargo:warning=winres: {e} (continuing without icon)");
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", icon.display());

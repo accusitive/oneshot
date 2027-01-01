@@ -52,7 +52,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            g++-mingw-w64-x86-64 wine64 xvfb
+            g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 wine64 xvfb
 
       - name: Cross-build exe + installer
         run: bash packaging/windows/build.sh

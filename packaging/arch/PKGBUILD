@@ -27,7 +27,7 @@ pkgdesc="Lightweight screenshot daemon (global hotkey -> crop overlay -> clipboa
 arch=('x86_64')
 url="https://github.com/accusitive/oneshot"
 license=('MIT')
-depends=('glibc' 'gcc-libs' 'libx11' 'libglvnd')
+depends=('glibc' 'gcc-libs' 'libx11' 'libglvnd' 'libxkbcommon')
 makedepends=('cargo' 'rust' 'git')
 optdepends=('zenity: save-file dialog for Ctrl+S'
             'kdialog: save-file dialog for Ctrl+S (fallback)')
