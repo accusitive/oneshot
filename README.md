@@ -191,13 +191,15 @@ JRSoftware.InnoSetup`) produces `target\installer\oneshot-setup.exe`:
 .\packaging\windows\build.ps1 -SkipCargoBuild
 ```
 
-Every push runs CI (`.github/workflows/ci.yml`): on Windows, tests +
-installer compile with the setup/portable exes as a workflow artifact;
-on Linux (`ubuntu-latest`), tests, a release build, an Xvfb
-end-to-end smoke test (hotkey → drag → clipboard PNG, Ctrl+S fallback
-save, Esc cancel) via `xdotool`/`xclip`, the config GUI build +
-`--frames` smoke run, and a clang/MinGW cross-build of
-`oneshot-config.exe`.
+Every push runs CI (`.github/workflows/ci.yml`) on Linux runners:
+tests, a release build, and an Xvfb end-to-end smoke test (hotkey →
+drag → clipboard PNG, Ctrl+S fallback save, Esc cancel) via
+`xdotool`/`xclip`, plus the config GUI build + `--frames` smoke run.
+The Windows binaries are cross-compiled there too (`cargo`
+windows-gnu target + clang/MinGW config GUI + Inno Setup under
+Wine, all via `packaging/windows/build.sh`) and smoke-tested under
+Wine — no Windows VM needed. The release workflow
+(`.github/workflows/release.yml`) publishes from a tag the same way.
 
 ### Cross-building the config GUI
 

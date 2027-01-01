@@ -5,6 +5,12 @@ name: Release
 # Assets: oneshot-setup.exe (installer), oneshot.exe (portable),
 # oneshot-config.exe (portable Configure... UI), SHA256SUMS.txt and
 # latest.json (what the in-app updater polls).
+#
+# Everything is cross-compiled on an Ubuntu runner (cargo
+# windows-gnu target + clang/MinGW config GUI, Inno Setup under
+# Wine — see packaging/windows/build.sh, the same entry point CI
+# uses). packaging/windows/build.ps1 is the native-Windows
+# equivalent for local builds.
 
 on:
   push:
@@ -19,48 +25,66 @@ concurrency:
 
 jobs:
   release:
-    name: Windows release
-    runs-on: windows-2025
+    name: Windows release (cross-compiled on Linux)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - name: Check tag matches Cargo.toml version
-        shell: pwsh
+        id: ver
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          if ("v$version" -ne $env:GITHUB_REF_NAME) {
-            throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
-          }
+          version="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Install Rust
+      - name: Install Rust (with Windows target)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
 
       - name: Test
         run: cargo test --release
 
-      - name: Install Inno Setup
-        shell: pwsh
-        run: choco install -y --no-progress innosetup
+      - name: Install cross toolchain + Wine
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang ninja-build lld g++-mingw-w64-x86-64 wine64 xvfb
 
-      - name: Build exe + installer
-        shell: pwsh
-        run: .\packaging\windows\build.ps1
+      - name: Cross-build exe + installer
+        run: bash packaging/windows/build.sh
+
+      - name: Smoke test under Wine
+        run: |
+          export DISPLAY=:99 WINEDEBUG=-all
+          Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp & sleep 1
+          timeout 60 wine target/release/oneshot.exe --version
+          timeout 60 wine target/release/oneshot-config.exe --frames=5
 
       - name: Checksums + update manifest
-        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          $setupHash = (Get-FileHash .\target\installer\oneshot-setup.exe -Algorithm SHA256).Hash.ToLower()
-          $exeHash = (Get-FileHash .\target\release\oneshot.exe -Algorithm SHA256).Hash.ToLower()
-          $configHash = (Get-FileHash .\target\release\oneshot-config.exe -Algorithm SHA256).Hash.ToLower()
-          @("$setupHash  oneshot-setup.exe", "$exeHash  oneshot.exe", "$configHash  oneshot-config.exe") |
-            Set-Content -Encoding ascii .\target\installer\SHA256SUMS.txt
-          [ordered]@{
-            version = $version
-            url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/oneshot-setup.exe"
-            sha256 = $setupHash
-          } | ConvertTo-Json | Set-Content -Encoding ascii .\target\installer\latest.json
-          Get-Content .\target\installer\latest.json
+          setup_hash=$(sha256sum target/installer/oneshot-setup.exe | awk '{print $1}')
+          {
+            echo "$setup_hash  oneshot-setup.exe"
+            (cd target/release && sha256sum oneshot.exe oneshot-config.exe)
+          } > target/installer/SHA256SUMS.txt
+          python3 - "$VERSION" "$setup_hash" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" <<'PY'
+          import json, sys
+          version, sha256, repo, tag = sys.argv[1:5]
+          manifest = {
+              "version": version,
+              "url": f"https://github.com/{repo}/releases/download/{tag}/oneshot-setup.exe",
+              "sha256": sha256,
+          }
+          with open("target/installer/latest.json", "w") as f:
+              f.write(json.dumps(manifest, indent=2) + "\n")
+          PY
+          cat target/installer/latest.json
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v3
