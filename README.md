@@ -14,10 +14,13 @@ instantly → drag to select a region →
 
 On Windows it lives in the system tray (double-click the tray icon, or use
 its menu to screenshot/quit). Right-click the tray icon → **Configure…**
-opens a separate liquid-glass settings window (`oneshot-config.exe`, shipped
-next to `oneshot.exe` by the installer) for the hotkeys, save directory,
+opens the settings window (`oneshot-config.exe`, shipped next to
+`oneshot.exe` by the installer) for the hotkeys, save directory,
 update checks, and autostart; saving there reloads the running daemon live.
-On Linux it runs as a background daemon.
+On Linux the same settings window is `oneshot-config` (a normal X11
+window; the Arch package installs a desktop entry for it) — saving
+there also reloads the running daemon live (via `SIGUSR1`). The
+liquid-glass backdrop effect is Windows-only; see Limitations.
 
 `Ctrl+S` opens the system save-file dialog, pre-filled with a timestamped
 filename in `--save-dir` (default `~/Pictures/Screenshots` on both
@@ -33,9 +36,10 @@ toggle persist in `config.ini` — `%LOCALAPPDATA%\oneshot\config.ini` on
 Windows, `~/.config/oneshot/config.ini` on Linux. It's flat `key = value`
 lines (`hotkey = …` repeatable, `save_dir = …`, `check_updates = …`,
 `autostart = …`, plus `glass.*` appearance values for the config window);
-command-line flags override the file. On Windows the daemon re-reads it
-live when the Configure… window saves; on Linux (where the editor doesn't
-run) restart the daemon to apply edits.
+command-line flags override the file. Saving from the Configure… window
+makes a running daemon re-read it live on both platforms (Windows tray
+message, Linux `SIGUSR1` — `kill -USR1 $(pgrep oneshot)` does the same
+after hand-editing the file on Linux).
 
 ## Install (Windows)
 
@@ -82,12 +86,14 @@ How:
 
 - **No GUI framework, no async runtime, no threads.** Official Win32
   bindings via the `windows` crate on Windows (feature-gated to only the
-  APIs used), raw libxcb FFI on Linux. Everything the hot path needs (window
+  APIs used), pure-Rust [`x11rb`](https://crates.io/crates/x11rb) bindings
+  on Linux (core protocol only — no libxcb/libX11 linked at build or run
+  time). Everything the hot path needs (window
   classes, tray icon, atoms, keycode map) is created once at startup.
 - **Capture never touches client RAM on the display path.**
   Windows: `BitBlt` screen → GDI bitmap → overlay paints from that bitmap.
-  Linux: the `xcb_get_image` reply allocation *is* the frame buffer and is
-  handed straight to `xcb_put_image`, tiled under the 256 KiB request size
+  Linux: the `GetImage` reply allocation *is* the frame buffer and is
+  handed straight to `PutImage`, tiled under the 256 KiB request size
   limit. Pixels cross socket→client→socket once each, with no user-space
   memcpy in between.
 - **The framebuffer exists only while the overlay is open.** It is freed on
@@ -113,9 +119,10 @@ cargo build --release
 
 ### Linux
 
-Needs a Rust toolchain, a C linker, and libxcb development files to link
-(only the runtime `libxcb.so.1` is needed afterwards), e.g.
-`sudo apt install cargo libxcb1-dev` or `sudo dnf install libxcb-devel`.
+Needs only a Rust toolchain and a C linker — the X11 bindings are the
+pure-Rust `x11rb` crate, so there are no X libraries to install or link
+at build or run time, just an X11 server to talk to, e.g.
+`sudo apt install cargo` or `sudo dnf install cargo`.
 
 Run it under a systemd user service (see `examples/oneshot.service`):
 
@@ -130,30 +137,96 @@ systemctl --user enable --now oneshot
 
 Or just launch `oneshot --daemonize` from your autostart/`exec` line.
 
+#### Arch Linux (packaged)
+
+Arch users should build the package instead of downloading binaries:
+
+```sh
+cd packaging/arch
+makepkg -si
+```
+
+This builds the daemon and `oneshot-config` from source with clang
+and installs `/usr/bin/oneshot`, `/usr/bin/oneshot-config`, a systemd
+user unit (`/usr/lib/systemd/user/oneshot.service`), a desktop entry,
+and the icon. The in-tree `PKGBUILD` builds the checkout it lives in
+(including uncommitted changes); `packaging/arch/.SRCINFO` is the
+AUR form of the same package (tagged upstream release). Enable
+autostart with `systemctl --user enable oneshot` — or the GUI's
+"Start on login" checkbox, which does the same thing. Other distros
+are not packaged; build from source as above.
+
+The config GUI also builds standalone with clang (`cmake`, `ninja`,
+X11 and OpenGL headers required for GLFW):
+
+```sh
+cmake -S config-ui -B target/config-ui -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release
+cmake --build target/config-ui
+target/config-ui/bin/oneshot-config
+```
+
 ### Windows
 
 For end users, the installer above. From source, `cargo build --release`
 produces just the daemon; the Configure… window is a separate C++ binary
-under `config-ui\` (CMake + MSVC, adapted from the sibling
-`../imguiglass` proof of concept):
+under `config-ui\` (CMake, adapted from the sibling `../imguiglass`
+proof of concept). CMake builds it with clang on every platform —
+`clang-cl` + Ninja on Windows when available (the VS/MSVC generator
+is the fallback; `packaging\windows\build.ps1` picks automatically):
 
 ```powershell
-cmake -S config-ui -B target\config-ui
-cmake --build target\config-ui --config Release
-copy target\config-ui\bin\oneshot-config.exe target\release\
+cd config-ui
+cmake --preset native
+cmake --build --preset native
+copy ..\target\config-ui\native\bin\oneshot-config.exe ..\target\release\
 ```
 
-`installer\build.ps1` runs both builds. The same build plus
+`packaging\windows\build.ps1` runs both builds. The same build plus
 [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install
 JRSoftware.InnoSetup`) produces `target\installer\oneshot-setup.exe`:
 
 ```powershell
-.\installer\build.ps1            # cargo build --release + installer
-.\installer\build.ps1 -SkipCargoBuild
+.\packaging\windows\build.ps1            # cargo build --release + installer
+.\packaging\windows\build.ps1 -SkipCargoBuild
 ```
 
-Every push runs CI (`.github/workflows/ci.yml`): tests, release build,
-installer compile, and the setup/portable exes as a workflow artifact.
+Every push runs CI (`.github/workflows/ci.yml`): on Windows, tests +
+installer compile with the setup/portable exes as a workflow artifact;
+on Linux (`ubuntu-latest`), tests, a release build, an Xvfb
+end-to-end smoke test (hotkey → drag → clipboard PNG, Ctrl+S fallback
+save, Esc cancel) via `xdotool`/`xclip`, the config GUI build +
+`--frames` smoke run, and a clang/MinGW cross-build of
+`oneshot-config.exe`.
+
+### Cross-building the config GUI
+
+Both directions go through the toolchain files in
+`config-ui/cmake/` (presets are in `config-ui/CMakePresets.json`;
+run the commands from inside `config-ui\`):
+
+- **Windows exe from Linux** (needs clang, lld, and a MinGW-w64
+  sysroot — Arch: the `mingw-w64-*` packages):
+
+  ```sh
+  cmake --preset cross-windows-gnu
+  cmake --build --preset cross-windows-gnu
+  # → target/config-ui/cross-windows-gnu/bin/oneshoot-config.exe
+  #   (GUI subsystem, statically linked runtime: no MinGW/MSVC DLLs)
+  ```
+
+- **Linux binary from Windows** (needs the GNU-driver `clang++` from
+  the LLVM Windows install and a Linux sysroot — e.g. an extracted
+  Arch bootstrap tarball — pointed to by `LINUX_SYSROOT`):
+
+  ```powershell
+  $env:LINUX_SYSROOT = "C:\sysroot"
+  cmake --preset cross-linux-gnu
+  cmake --build --preset cross-linux-gnu
+  ```
+
+  The binary links the sysroot's glibc/libX11/libGL, so a current
+  Arch sysroot produces a binary needing a comparably current glibc.
 
 Or just run `target\release\oneshot.exe`; it appears in the tray. For
 autostart without the installer, put a shortcut in `shell:startup`.
@@ -187,11 +260,13 @@ the installer's).
 - On Windows, `PrintScreen` may be claimed by the Snipping Tool's
   "use Print Screen to open screen snipping" setting; `Ctrl+Alt+Shift+S`
   is always registered as a fallback.
-- The Configure… window (`oneshot-config.exe`, Windows only) samples a
-  live desktop capture excluded from screen capture, so screenshots
-  (including oneshot's own) can't include it — set
-  `ONESHOT_GLASS_ALLOW_CAPTURE=1` when launching it to opt out for
-  screenshots/sharing (backdrop then uses a masked fallback). Its glass sliders live
-  under a collapsed "Liquid glass" section and persist to the `glass.*`
-  values in `config.ini` (defaults: blur 25px, refraction 8px,
-  dispersion 0.63, tint 0).
+- On Windows, the Configure… window samples a live desktop capture
+  excluded from screen capture, so screenshots (including oneshot's
+  own) can't include it — set `ONESHOT_GLASS_ALLOW_CAPTURE=1` when
+  launching it to opt out for screenshots/sharing (backdrop then uses
+  a masked fallback). The Linux config window has no backdrop capture
+  (flat translucent panel instead of the glass shader) and is not
+  excluded from screenshots. Its glass sliders live under a collapsed
+  "Liquid glass" section (Linux: they only affect the panel's alpha)
+  and persist to the `glass.*` values in `config.ini` (defaults:
+  blur 25px, refraction 8px, dispersion 0.63, tint 0).

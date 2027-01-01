@@ -54,12 +54,20 @@ struct ConfigUiState {
     // Loaded settings kept for the unknown-key preservation in Settings.
     Settings base;
 
-    // Platform services supplied by windows_main.cpp.
+    // Platform services supplied by the platform main (windows_main.cpp
+    // on Windows, linux_main.cpp on Linux).
     // Mean sRGB luminance (0..1) of the desktop behind a client-space
     // rect; drives per-widget light/dark text inversion. Unset = dark.
     std::function<float(const ImVec2 &, const ImVec2 &)> backdrop_luma;
     std::function<bool(std::string &)> browse_save_dir; // in/out path text
     std::function<bool(const Settings &, std::string &)> apply_and_save;
+    // Physical down-state of a key, by ImGuiKey value, polled directly
+    // from the OS (GetAsyncKeyState on Windows, XQueryKeymap on Linux)
+    // for hotkey recording: a combo the daemon has grabbed globally is
+    // eaten by the grab and never arrives as a window key event, but
+    // its physical state is still visible. Unset = fall back to
+    // ImGui's own key state.
+    std::function<bool(int)> key_down_async;
 
     void InitFromSettings(const Settings &settings);
     Settings BuildSettings() const; // UI fields folded back into base

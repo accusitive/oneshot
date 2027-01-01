@@ -1,0 +1,36 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../target/config-ui/${presetName}",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "native",
+      "displayName": "Native build (clang-cl on Windows, clang++ on Linux)",
+      "inherits": "base"
+    },
+    {
+      "name": "cross-windows-gnu",
+      "displayName": "Cross-build Windows exe from Linux (MinGW-w64 sysroot)",
+      "inherits": "base",
+      "toolchainFile": "${sourceDir}/cmake/windows-gnu.toolchain.cmake"
+    },
+    {
+      "name": "cross-linux-gnu",
+      "displayName": "Cross-build Linux binary from Windows (needs LINUX_SYSROOT)",
+      "inherits": "base",
+      "toolchainFile": "${sourceDir}/cmake/linux-gnu.toolchain.cmake",
+      "cacheVariables": { "CMAKE_SYSROOT": "$env{LINUX_SYSROOT}" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "native", "configurePreset": "native" },
+    { "name": "cross-windows-gnu", "configurePreset": "cross-windows-gnu" },
+    { "name": "cross-linux-gnu", "configurePreset": "cross-linux-gnu" }
+  ]
+}

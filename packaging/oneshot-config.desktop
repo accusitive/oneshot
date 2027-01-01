@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Oneshot Configure
+GenericName=Screenshot Settings
+Comment=Configure oneshot hotkeys, save directory and startup behavior
+Exec=oneshot-config
+Icon=oneshot
+Terminal=false
+Categories=Settings;Utility;
+StartupWMClass=oneshot-config

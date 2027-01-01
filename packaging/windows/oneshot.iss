@@ -1,7 +1,7 @@
 ; oneshot installer (Inno Setup 6). Per-user install: no administrator
 ; rights needed, everything lands under %LOCALAPPDATA%\Programs\oneshot.
-; Build it with installer\build.ps1 (or directly:
-;   ISCC.exe /DMyAppVersion=0.3.0 installer\oneshot.iss ).
+; Build it with packaging\windows\build.ps1 (or directly:
+;   ISCC.exe /DMyAppVersion=0.3.0 packaging\windows\oneshot.iss ).
 ; The version must match Cargo.toml; CI passes it in automatically.
 
 #define MyAppName "oneshot"
@@ -23,8 +23,8 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-LicenseFile=..\LICENSE
-OutputDir=..\target\installer
+LicenseFile=..\..\LICENSE
+OutputDir=..\..\target\installer
 OutputBaseFilename=oneshot-setup
 SetupIconFile=oneshot.ico
 Compression=lzma2
@@ -42,9 +42,9 @@ Name: "startup"; Description: "Start oneshot automatically when Windows starts";
 ; the autostart Run value on upgrade.
 
 [Files]
-Source: "..\target\release\oneshot.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\oneshot-config.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
+Source: "..\..\target\release\oneshot.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\release\oneshot-config.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
 
 [Registry]
 ; Autostart for the current user (removed again on uninstall).

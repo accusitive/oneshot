@@ -1,7 +1,5 @@
 #include "ui_config.hpp"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -135,10 +133,11 @@ ImVec4 AccentAt(const ConfigUiState &state, const ImVec4 &onDark, const ImVec4 &
 // press (with whatever modifiers are held) becomes its spec, spelled in
 // the daemon's --key vocabulary.
 //
-// Detection polls GetAsyncKeyState edge transitions instead of ImGui's
+// Detection polls the physical key state (ConfigUiState::key_down_async:
+// GetAsyncKeyState on Windows, XQueryKeymap on Linux) instead of ImGui's
 // message-fed key state, deliberately: a combo the daemon currently has
 // registered globally (e.g. the default ctrl+alt+shift+s) is eaten by
-// RegisterHotKey and never delivered to this window as a key message,
+// the global grab and never delivered to this window as a key event,
 // but its physical key state is still visible here. Modifiers are read
 // live the same way, so ctrl+alt+shift+s records correctly while held.
 
@@ -148,20 +147,29 @@ struct Modifiers {
     bool ctrl = false, alt = false, shift = false, super = false;
 };
 
-bool KeyDownAsync(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+// Key identity throughout the capture logic is the ImGuiKey value; the
+// platform callback maps it to whatever its OS polling needs.
+bool KeyDownFor(const ConfigUiState &state, ImGuiKey key) {
+    if (state.key_down_async) return state.key_down_async(static_cast<int>(key));
+    return ImGui::IsKeyDown(key);
+}
 
-Modifiers CurrentModifiers() {
+Modifiers CurrentModifiers(const ConfigUiState &state) {
     const ImGuiIO &io = ImGui::GetIO();
     Modifiers m;
-    m.ctrl = io.KeyCtrl || KeyDownAsync(VK_CONTROL);
-    m.alt = io.KeyAlt || KeyDownAsync(VK_MENU);
-    m.shift = io.KeyShift || KeyDownAsync(VK_SHIFT);
-    m.super = io.KeySuper || KeyDownAsync(VK_LWIN) || KeyDownAsync(VK_RWIN);
+    m.ctrl = io.KeyCtrl || KeyDownFor(state, ImGuiKey_LeftCtrl) ||
+             KeyDownFor(state, ImGuiKey_RightCtrl);
+    m.alt = io.KeyAlt || KeyDownFor(state, ImGuiKey_LeftAlt) ||
+            KeyDownFor(state, ImGuiKey_RightAlt);
+    m.shift = io.KeyShift || KeyDownFor(state, ImGuiKey_LeftShift) ||
+              KeyDownFor(state, ImGuiKey_RightShift);
+    m.super = io.KeySuper || KeyDownFor(state, ImGuiKey_LeftSuper) ||
+              KeyDownFor(state, ImGuiKey_RightSuper);
     return m;
 }
 
-std::string PendingModifiersText() {
-    const Modifiers m = CurrentModifiers();
+std::string PendingModifiersText(const ConfigUiState &state) {
+    const Modifiers m = CurrentModifiers(state);
     std::string out;
     if (m.ctrl) out += "ctrl+";
     if (m.alt) out += "alt+";
@@ -170,9 +178,9 @@ std::string PendingModifiersText() {
     return out;
 }
 
-CaptureResult PollKeyCapture(std::string &specOut) {
+CaptureResult PollKeyCapture(const ConfigUiState &state, std::string &specOut) {
     struct Candidate {
-        int vk;
+        ImGuiKey key;
         const char *name;
     };
     static const std::array<Candidate, 65> candidates = [] {
@@ -180,62 +188,63 @@ CaptureResult PollKeyCapture(std::string &specOut) {
         size_t n = 0;
         // One literal per key: pointing into a shared alphabet string
         // would append the whole remaining suffix ("s" -> "stuvwxyz").
+        // ImGuiKey letters/digits/F-keys are contiguous enum ranges.
         static const char *letterNames[] = {
             "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
             "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"};
         static const char *digitNames[] = {"0", "1", "2", "3", "4",
                                            "5", "6", "7", "8", "9"};
         for (int i = 0; i < 26; i++)
-            c[n++] = {'A' + i, letterNames[i]};
+            c[n++] = {static_cast<ImGuiKey>(ImGuiKey_A + i), letterNames[i]};
         for (int i = 0; i < 10; i++)
-            c[n++] = {'0' + i, digitNames[i]};
-        const char *fnames[] = {
+            c[n++] = {static_cast<ImGuiKey>(ImGuiKey_0 + i), digitNames[i]};
+        static const char *fnames[] = {
             "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
             "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22",
             "f23", "f24"};
         for (int i = 0; i < 24; i++)
-            c[n++] = {VK_F1 + i, fnames[i]};
-        c[n++] = {VK_SNAPSHOT, "printscreen"};
-        c[n++] = {VK_INSERT, "insert"};
-        c[n++] = {VK_DELETE, "delete"};
-        c[n++] = {VK_HOME, "home"};
-        c[n++] = {VK_END, "end"};
+            c[n++] = {static_cast<ImGuiKey>(ImGuiKey_F1 + i), fnames[i]};
+        c[n++] = {ImGuiKey_PrintScreen, "printscreen"};
+        c[n++] = {ImGuiKey_Insert, "insert"};
+        c[n++] = {ImGuiKey_Delete, "delete"};
+        c[n++] = {ImGuiKey_Home, "home"};
+        c[n++] = {ImGuiKey_End, "end"};
         return c;
     }();
 
     // Edge detection over candidate keys. The baseline frame only
     // snapshots current state, so a key already held when recording
     // starts (e.g. the click's own keystrokes) can't fire instantly.
-    static bool prev[256] = {};
+    static bool prev[ImGuiKey_COUNT] = {};
     static bool haveBaseline = false;
-    bool cur[256] = {};
-    for (const Candidate &c : candidates) cur[c.vk] = KeyDownAsync(c.vk);
-    cur[VK_ESCAPE] = KeyDownAsync(VK_ESCAPE);
-    cur[VK_BACK] = KeyDownAsync(VK_BACK);
+    bool cur[ImGuiKey_COUNT] = {};
+    for (const Candidate &c : candidates) cur[c.key] = KeyDownFor(state, c.key);
+    cur[ImGuiKey_Escape] = KeyDownFor(state, ImGuiKey_Escape);
+    cur[ImGuiKey_Backspace] = KeyDownFor(state, ImGuiKey_Backspace);
     auto commitPrev = [&] {
-        for (const Candidate &c : candidates) prev[c.vk] = cur[c.vk];
-        prev[VK_ESCAPE] = cur[VK_ESCAPE];
-        prev[VK_BACK] = cur[VK_BACK];
+        for (const Candidate &c : candidates) prev[c.key] = cur[c.key];
+        prev[ImGuiKey_Escape] = cur[ImGuiKey_Escape];
+        prev[ImGuiKey_Backspace] = cur[ImGuiKey_Backspace];
     };
     if (!haveBaseline) {
         commitPrev();
         haveBaseline = true;
         return CaptureResult::None;
     }
-    auto edge = [&](int vk) { return cur[vk] && !prev[vk]; };
+    auto edge = [&](ImGuiKey key) { return cur[key] && !prev[key]; };
 
     CaptureResult result = CaptureResult::None;
     const Candidate *hit = nullptr;
-    if (edge(VK_ESCAPE)) {
+    if (edge(ImGuiKey_Escape)) {
         result = CaptureResult::Cancelled;
-    } else if (edge(VK_BACK)) {
+    } else if (edge(ImGuiKey_Backspace)) {
         result = CaptureResult::Cleared;
     } else {
         for (const Candidate &c : candidates) {
-            if (edge(c.vk)) { hit = &c; break; }
+            if (edge(c.key)) { hit = &c; break; }
         }
         if (hit) {
-            const Modifiers m = CurrentModifiers();
+            const Modifiers m = CurrentModifiers(state);
             specOut.clear();
             if (m.ctrl) specOut += "ctrl+";
             if (m.alt) specOut += "alt+";
@@ -295,7 +304,7 @@ void draw_config_ui(ConfigUiState &state, std::vector<GlassRect> &glass_rects) {
         state.capturing_row = -1;
     if (state.capturing_row >= 0) {
         std::string captured;
-        switch (PollKeyCapture(captured)) {
+        switch (PollKeyCapture(state, captured)) {
             case CaptureResult::Captured:
                 CopyToBuf(state.hotkey_rows[static_cast<size_t>(state.capturing_row)].buf,
                           captured);
@@ -368,7 +377,7 @@ void draw_config_ui(ConfigUiState &state, std::vector<GlassRect> &glass_rects) {
     if (state.capturing_row >= 0) {
         // Live feedback: held modifiers appear as you press them, so
         // ctrl+alt+shift+... builds up visibly before the main key.
-        const std::string pending = PendingModifiersText();
+        const std::string pending = PendingModifiersText(state);
         const std::string hint = pending.empty()
                                      ? "Press keys. Esc cancels, Backspace clears."
                                      : pending + "\xE2\x80\xA6";
@@ -465,7 +474,12 @@ void draw_config_ui(ConfigUiState &state, std::vector<GlassRect> &glass_rects) {
     {
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         PushControls(LightAt(state, pos, ImVec2(300.0f, ImGui::GetFrameHeight())));
-        ImGui::InputTextWithHint("##savedir", "C:\\Users\\you\\Pictures\\Screenshots",
+#if defined(_WIN32)
+        const char *saveDirHint = "C:\\Users\\you\\Pictures\\Screenshots";
+#else
+        const char *saveDirHint = "/home/you/Pictures/Screenshots";
+#endif
+        ImGui::InputTextWithHint("##savedir", saveDirHint,
                                  state.save_dir_buf.data(), state.save_dir_buf.size());
         PopControls();
     }
@@ -491,10 +505,18 @@ void draw_config_ui(ConfigUiState &state, std::vector<GlassRect> &glass_rects) {
         ImGui::Checkbox(label, value);
         PopControls();
     };
+#if defined(_WIN32)
     drawCheckbox("Start with Windows", &state.autostart);
+#else
+    drawCheckbox("Start on login (systemd --user)", &state.autostart);
+#endif
     drawCheckbox("Check for updates daily", &state.check_updates);
     if (!state.check_updates) {
+#if defined(_WIN32)
         const char *hint = "Off also hides the tray menu item.";
+#else
+        const char *hint = "Update checks are Windows-only; ignored on Linux.";
+#endif
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         PushControls(LightAt(state, pos, ImGui::CalcTextSize(hint)));
         ImGui::TextDisabled("%s", hint);

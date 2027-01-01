@@ -1,0 +1,11 @@
+[Unit]
+Description=oneshot screenshot daemon (global hotkey -> crop overlay -> clipboard/PNG)
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/oneshot
+Restart=on-failure
+# No --daemonize with systemd: Type=simple foreground is the point.
+
+[Install]
+WantedBy=default.target

@@ -44,7 +44,7 @@ jobs:
 
       - name: Build exe + installer
         shell: pwsh
-        run: .\installer\build.ps1
+        run: .\packaging\windows\build.ps1
 
       - name: Checksums + update manifest
         shell: pwsh

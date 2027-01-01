@@ -1,14 +1,27 @@
 #include "config_file.hpp"
 
-#include <windows.h>
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <cmath>
-#include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -51,11 +64,18 @@ std::string FormatFloat(float v) {
     return s.empty() ? "0" : s;
 }
 
-char *DupEnv(const char *name) {
-    char *value = nullptr;
-    _dupenv_s(&value, nullptr, name);
-    return value;
+// std::getenv (both toolchains), copied so callers never free environ.
+std::optional<std::string> GetEnv(const char *name) {
+    const char *value = std::getenv(name);
+    if (!value || !*value) return std::nullopt;
+    return std::string(value);
 }
+
+std::filesystem::path ConfigPathIn(const std::string &dir, const char *name) {
+    return std::filesystem::path(dir) / name;
+}
+
+#if defined(_WIN32)
 
 std::string SiblingExePath(const char *exeName) {
     char path[MAX_PATH * 2];
@@ -80,34 +100,81 @@ constexpr const wchar_t *kRunSubKey =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr const wchar_t *kRunValueName = L"oneshot";
 
+#else // !_WIN32
+
+// ~/.config/systemd/user (honoring XDG_CONFIG_HOME), where
+// `systemctl --user enable` puts its wants/ symlinks.
+std::filesystem::path SystemdUserDir() {
+    if (auto xdg = GetEnv("XDG_CONFIG_HOME"))
+        return std::filesystem::path(*xdg) / "systemd" / "user";
+    if (auto home = GetEnv("HOME"))
+        return std::filesystem::path(*home) / ".config" / "systemd" / "user";
+    return std::filesystem::path(".config") / "systemd" / "user";
+}
+
+bool RunSystemctlUser(const char *verb) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        const int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+        }
+        execlp("systemctl", "systemctl", "--user", verb, "oneshot.service",
+               static_cast<char *>(nullptr));
+        _exit(127);
+    }
+    if (pid < 0) return false;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+#endif // _WIN32
+
 } // namespace
 
 std::string ConfigFilePath() {
-    std::string path;
-    if (char *base = DupEnv("LOCALAPPDATA")) {
-        path = base;
-        free(base);
-    } else if (char *profile = DupEnv("USERPROFILE")) {
-        path = profile;
-        free(profile);
-        path += "\\AppData\\Local";
+    std::filesystem::path base;
+#if defined(_WIN32)
+    if (auto local = GetEnv("LOCALAPPDATA")) {
+        base = *local;
+    } else if (auto profile = GetEnv("USERPROFILE")) {
+        base = std::filesystem::path(*profile) / "AppData" / "Local";
     } else {
-        path = ".";
+        base = ".";
     }
-    path += "\\oneshot";
-    return path;
+#else
+    // Same rule as the daemon (src/config.rs): $XDG_CONFIG_HOME, else
+    // ~/.config.
+    if (auto xdg = GetEnv("XDG_CONFIG_HOME")) {
+        base = *xdg;
+    } else if (auto home = GetEnv("HOME")) {
+        base = std::filesystem::path(*home) / ".config";
+    } else {
+        base = ".config";
+    }
+#endif
+    return (base / "oneshot").string();
 }
 
 Settings LoadSettings(const std::string &path) {
     Settings s;
     s.hotkeys = {"printscreen", "ctrl+alt+shift+s"};
-    if (char *profile = DupEnv("USERPROFILE")) {
-        s.save_dir = std::string(profile) + "\\Pictures\\Screenshots";
-        free(profile);
-    }
-    s.autostart = ReadAutostartRegistry();
+#if defined(_WIN32)
+    if (auto profile = GetEnv("USERPROFILE"))
+        s.save_dir =
+            (std::filesystem::path(*profile) / "Pictures" / "Screenshots").string();
+#else
+    if (auto home = GetEnv("HOME"))
+        s.save_dir =
+            (std::filesystem::path(*home) / "Pictures" / "Screenshots").string();
+#endif
+    s.autostart = ReadAutostart();
 
-    std::ifstream in(path + "\\config.ini");
+    std::ifstream in(ConfigPathIn(path, "config.ini"));
     if (!in) return s;
 
     bool fileHotkeys = false;
@@ -166,8 +233,8 @@ bool SaveSettings(const std::string &path, const Settings &s) {
     for (const auto &[key, value] : s.extra)
         out << key << " = " << value << "\n";
 
-    const std::string tmpPath = path + "\\config.ini.tmp";
-    const std::string finalPath = path + "\\config.ini";
+    const std::filesystem::path tmpPath = ConfigPathIn(path, "config.ini.tmp");
+    const std::filesystem::path finalPath = ConfigPathIn(path, "config.ini");
     {
         std::ofstream file(tmpPath, std::ios::trunc);
         if (!file) return false;
@@ -175,11 +242,18 @@ bool SaveSettings(const std::string &path, const Settings &s) {
         file.flush();
         if (!file) return false;
     }
-    return MoveFileExA(tmpPath.c_str(), finalPath.c_str(),
+#if defined(_WIN32)
+    return MoveFileExA(tmpPath.string().c_str(), finalPath.string().c_str(),
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    std::filesystem::rename(tmpPath, finalPath, ec);
+    return !ec;
+#endif
 }
 
-bool ReadAutostartRegistry() {
+#if defined(_WIN32)
+
+bool ReadAutostart() {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunSubKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
         return false;
@@ -223,10 +297,51 @@ void PostReloadToDaemon() {
     if (tray) PostMessageW(tray, kWmReloadConfig, 0, 0);
 }
 
+#else // !_WIN32
+
+bool ReadAutostart() {
+    const std::filesystem::path link =
+        SystemdUserDir() / "default.target.wants" / "oneshot.service";
+    std::error_code ec;
+    return std::filesystem::is_symlink(link, ec) || std::filesystem::exists(link, ec);
+}
+
+bool ApplyAutostart(bool on, std::string &error) {
+    if (RunSystemctlUser(on ? "enable" : "disable")) return true;
+    error = on ? "Couldn't enable the oneshot systemd user service "
+                 "(is oneshot.service installed? see packaging/arch)."
+               : "Couldn't disable the oneshot systemd user service.";
+    return false;
+}
+
+void PostReloadToDaemon() {
+    // The Linux daemon reloads config.ini on SIGUSR1 (see
+    // src/platform/linux.rs). Find oneshot processes owned by us in
+    // /proc and signal them; no pidfile exists to read instead.
+    DIR *proc = opendir("/proc");
+    if (!proc) return;
+    const uid_t me = geteuid();
+    while (const dirent *entry = readdir(proc)) {
+        const char *name = entry->d_name;
+        if (name[0] < '0' || name[0] > '9') continue;
+        const std::string pidDir = std::string("/proc/") + name;
+        std::ifstream comm(pidDir + "/comm");
+        std::string exe;
+        if (!(comm >> exe) || exe != "oneshot") continue;
+        struct stat st {};
+        if (stat(pidDir.c_str(), &st) != 0 || st.st_uid != me) continue;
+        kill(static_cast<pid_t>(std::atoi(name)), SIGUSR1);
+    }
+    closedir(proc);
+}
+
+#endif // _WIN32
+
 bool ApplyAndPersist(const Settings &settings, const std::string &dir,
                      std::string &error) {
     if (!SaveSettings(dir, settings)) {
-        error = "Couldn't write " + dir + "\\config.ini.";
+        error = "Couldn't write " +
+                ConfigPathIn(dir, "config.ini").string() + ".";
         return false;
     }
     if (!ApplyAutostart(settings.autostart, error)) return false;

@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1130,6 +1131,36 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     ui.browse_save_dir = [hwnd](std::string &io) { return BrowseForFolder(hwnd, io); };
     ui.apply_and_save = [&configDir](const Settings &s, std::string &error) {
         return ApplyAndPersist(s, configDir, error);
+    };
+    // Physical key polling for hotkey recording (see ui_config.cpp):
+    // a combo the daemon grabbed globally never reaches this window,
+    // but GetAsyncKeyState still sees it held.
+    ui.key_down_async = [](int key) {
+        int vk = 0;
+        const ImGuiKey k = static_cast<ImGuiKey>(key);
+        switch (k) {
+            case ImGuiKey_Escape: vk = VK_ESCAPE; break;
+            case ImGuiKey_Backspace: vk = VK_BACK; break;
+            case ImGuiKey_PrintScreen: vk = VK_SNAPSHOT; break;
+            case ImGuiKey_Insert: vk = VK_INSERT; break;
+            case ImGuiKey_Delete: vk = VK_DELETE; break;
+            case ImGuiKey_Home: vk = VK_HOME; break;
+            case ImGuiKey_End: vk = VK_END; break;
+            case ImGuiKey_LeftCtrl: case ImGuiKey_RightCtrl: vk = VK_CONTROL; break;
+            case ImGuiKey_LeftAlt: case ImGuiKey_RightAlt: vk = VK_MENU; break;
+            case ImGuiKey_LeftShift: case ImGuiKey_RightShift: vk = VK_SHIFT; break;
+            case ImGuiKey_LeftSuper: vk = VK_LWIN; break;
+            case ImGuiKey_RightSuper: vk = VK_RWIN; break;
+            default:
+                if (k >= ImGuiKey_A && k <= ImGuiKey_Z)
+                    vk = 'A' + (k - ImGuiKey_A);
+                else if (k >= ImGuiKey_0 && k <= ImGuiKey_9)
+                    vk = '0' + (k - ImGuiKey_0);
+                else if (k >= ImGuiKey_F1 && k <= ImGuiKey_F24)
+                    vk = VK_F1 + (k - ImGuiKey_F1);
+                break;
+        }
+        return vk != 0 && (GetAsyncKeyState(vk) & 0x8000) != 0;
     };
 
     // Seed the clean desktop texture while hidden, then show the window.

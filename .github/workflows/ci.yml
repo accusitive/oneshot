@@ -35,7 +35,7 @@ jobs:
 
       - name: Build exe + installer
         shell: pwsh
-        run: .\installer\build.ps1
+        run: .\packaging\windows\build.ps1
 
       - name: Smoke test (exit codes; GUI app has no console here)
         shell: pwsh
@@ -55,3 +55,86 @@ jobs:
             target/installer/oneshot-setup.exe
             target/release/oneshot.exe
           if-no-files-found: error
+
+  linux:
+    name: Linux (test + Xvfb smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Clippy (informational)
+        run: cargo clippy --all-targets
+
+      - name: Build + CLI smoke
+        run: |
+          cargo build --release
+          ./target/release/oneshot --version
+          ./target/release/oneshot --help >/dev/null
+          # Without a display the daemon must fail cleanly, not hang.
+          if env -u DISPLAY ./target/release/oneshot --key f9; then
+            echo "expected failure without DISPLAY" >&2; exit 1
+          fi
+
+      - name: Build config GUI (Linux, clang) + cross-build for Windows
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang ninja-build \
+            libx11-dev libgl-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxi-dev \
+            g++-mingw-w64-x86-64 lld
+          cmake -S config-ui -B target/config-ui-linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build target/config-ui-linux
+          test -x target/config-ui-linux/bin/oneshot-config
+          # Windows-from-Linux cross build (clang + MinGW-w64 + lld).
+          cmake -S config-ui -B target/config-ui-win -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            --toolchain "$PWD/config-ui/cmake/windows-gnu.toolchain.cmake"
+          cmake --build target/config-ui-win
+          test -f target/config-ui-win/bin/oneshot-config.exe
+
+      - name: Xvfb end-to-end (hotkey -> drag -> clipboard + save)
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xdotool xclip
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp & XVFB=$!
+          sleep 1
+          # Config GUI smoke: renders frames headlessly and exits.
+          ./target/config-ui-linux/bin/oneshot-config --frames=5
+          mkdir -p shots empty-path
+          # No zenity/kdialog on PATH for the daemon: Ctrl+S must fall
+          # back to saving straight into --save-dir.
+          env PATH="$PWD/empty-path" ./target/release/oneshot \
+            --key f9 --save-dir "$PWD/shots" &
+          DAEMON=$!
+          cleanup() { kill $DAEMON $XVFB 2>/dev/null || true; }
+          trap cleanup EXIT
+          sleep 1
+          kill -0 $DAEMON
+          xdotool key F9; sleep 0.6
+          xdotool mousemove --sync 100 100; xdotool mousedown 1; sleep 0.2
+          xdotool mousemove --sync 400 300; sleep 0.2
+          xdotool mouseup 1; sleep 0.3
+          xdotool key Return; sleep 0.6
+          timeout 10 xclip -selection clipboard -t TARGETS -o | grep -x image/png
+          timeout 10 xclip -selection clipboard -t image/png -o > clip.png
+          python3 -c "import struct;d=open('clip.png','rb').read();assert d[:8]==b'\\x89PNG\\r\\n\\x1a\\n',d[:8];assert struct.unpack('>II',d[16:24])==(300,200),struct.unpack('>II',d[16:24])"
+          # Full-screen Ctrl+S save to the fallback path.
+          xdotool key F9; sleep 0.6
+          xdotool key ctrl+s; sleep 1
+          ls shots/*.png
+          python3 -c "import struct,glob;f=sorted(glob.glob('shots/*.png'))[-1];d=open(f,'rb').read();assert struct.unpack('>II',d[16:24])==(1280,1024),struct.unpack('>II',d[16:24])"
+          # Esc cancels an overlay; the daemon keeps running.
+          xdotool key F9; sleep 0.6
+          xdotool key Escape; sleep 0.4
+          kill -0 $DAEMON

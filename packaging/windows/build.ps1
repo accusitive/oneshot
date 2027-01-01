@@ -8,7 +8,8 @@
   set $env:ISCC_PATH to override the ISCC.exe location. Output:
   target\installer\oneshot-setup.exe (plus its SHA-256 on the console).
   Also builds config-ui\ (the separate C++ oneshot-config.exe launched
-  from the tray's Configure... item; needs CMake + MSVC) into
+  from the tray's Configure... item; needs CMake, and clang-cl + Ninja
+  when available — the default MSVC generator is the fallback) into
   target\release\ next to the daemon.
 
 .PARAMETER SkipCargoBuild
@@ -18,7 +19,8 @@
 param([switch]$SkipCargoBuild)
 
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
+# This script lives in packaging\windows\; the repo root is two levels up.
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 $version = (Select-String -Path "$root\Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 if (-not $version) { throw "could not determine version from Cargo.toml" }
@@ -37,14 +39,29 @@ try {
     $configExe = "$root\target\release\oneshot-config.exe"
     if (-not ($SkipCargoBuild -and (Test-Path $configExe))) {
         if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
-            throw "cmake not found; required to build config-ui\oneshot-config.exe (or install CMake + MSVC and retry)."
+            throw "cmake not found; required to build config-ui\oneshot-config.exe (or install CMake and retry)."
         }
-        cmake -S "$root\config-ui" -B "$root\target\config-ui"
+        # clang everywhere is preferred: Ninja + clang-cl when present,
+        # else the default (Visual Studio/MSVC) generator as before.
+        $useClang = (Get-Command clang-cl -ErrorAction SilentlyContinue) -and
+                    (Get-Command ninja -ErrorAction SilentlyContinue)
+        if ($useClang) {
+            cmake -S "$root\config-ui" -B "$root\target\config-ui" -G Ninja `
+                -DCMAKE_BUILD_TYPE=Release `
+                -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+        } else {
+            Write-Warning "clang-cl and/or ninja not found; building config-ui with the default MSVC generator instead (install LLVM to use clang)."
+            cmake -S "$root\config-ui" -B "$root\target\config-ui"
+        }
         if ($LASTEXITCODE -ne 0) { throw "cmake configure for config-ui failed" }
         # Debug and Release share bin\oneshot-config.exe; force a fresh
         # Release link so a stale Debug exe can never be packaged.
         Remove-Item "$root\target\config-ui\bin\oneshot-config.exe" -Force -ErrorAction SilentlyContinue
-        cmake --build "$root\target\config-ui" --config Release
+        if ($useClang) {
+            cmake --build "$root\target\config-ui"
+        } else {
+            cmake --build "$root\target\config-ui" --config Release
+        }
         if ($LASTEXITCODE -ne 0) { throw "config-ui build failed" }
         Copy-Item "$root\target\config-ui\bin\oneshot-config.exe" $configExe -Force
     }

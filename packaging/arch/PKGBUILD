@@ -1,0 +1,99 @@
+# Maintainer: oneshot contributors
+#
+# Arch package for oneshot (daemon + oneshot-config GUI), built from
+# source with clang. Two ways to build it:
+#
+#   1. From this checkout (recommended while developing):
+#        cd packaging/arch && makepkg -si
+#      The PKGBUILD detects the surrounding git checkout and builds
+#      it directly, including uncommitted changes.
+#
+#   2. Copied out on its own (e.g. an AUR submission): the same
+#      PKGBUILD falls back to cloning the tagged upstream release.
+#      Regenerate .SRCINFO for that form with
+#        makepkg --printsrcinfo > .SRCINFO
+#      from a directory that is NOT inside the checkout (so the
+#      upstream source line is recorded).
+#
+# ImGui and GLFW are pinned, checksummed tarballs (no git clones at
+# CMake time); the Rust crates are fetched by cargo during build(),
+# as with most Rust AUR packages.
+
+pkgname=oneshot
+pkgver=0.3.0 # keep in sync with Cargo.toml
+pkgrel=1
+pkgdesc="Lightweight screenshot daemon (global hotkey -> crop overlay -> clipboard/PNG) with oneshot-config GUI"
+arch=('x86_64')
+url="https://github.com/accusitive/oneshot"
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'libx11' 'libglvnd')
+makedepends=('cargo' 'rust' 'clang' 'cmake' 'ninja' 'git')
+optdepends=('zenity: save-file dialog for Ctrl+S'
+            'kdialog: save-file dialog for Ctrl+S (fallback)')
+
+_glfw_ver=3.4
+_imgui_ver=1.91.9b
+
+if [[ -f "$startdir/../../Cargo.toml" ]]; then
+    # In-checkout build: build the checkout this PKGBUILD lives in.
+    _checkout="$(cd "$startdir/../.." && pwd)"
+    source=("https://github.com/glfw/glfw/archive/refs/tags/$_glfw_ver.tar.gz"
+            "https://github.com/ocornut/imgui/archive/refs/tags/v$_imgui_ver.tar.gz")
+    sha256sums=('c038d34200234d071fae9345bc455e4a8f2f544ab60150765d7704e08f3dac01'
+                '8e1bbc76c71d74fef2fb85db7e7ca8eba13d6a86623c54992b60162db554ffdb')
+else
+    _checkout="$srcdir/oneshot"
+    source=("git+https://github.com/accusitive/oneshot.git#tag=v$pkgver"
+            "https://github.com/glfw/glfw/archive/refs/tags/$_glfw_ver.tar.gz"
+            "https://github.com/ocornut/imgui/archive/refs/tags/v$_imgui_ver.tar.gz")
+    sha256sums=('SKIP'
+                'c038d34200234d071fae9345bc455e4a8f2f544ab60150765d7704e08f3dac01'
+                '8e1bbc76c71d74fef2fb85db7e7ca8eba13d6a86623c54992b60162db554ffdb')
+fi
+
+build() {
+    # Build from a clean copy: cargo's build-script fingerprint scan
+    # walks the whole source tree, and in an in-checkout build that
+    # includes this directory's own src/ and pkg/ (the latter is
+    # unreadable by design), access to which fails the build.
+    local _src="$srcdir/build-src"
+    mkdir -p "$_src"
+    tar --exclude='./.git' \
+        --exclude='./target' \
+        --exclude='./packaging/arch/src' \
+        --exclude='./packaging/arch/pkg' \
+        --exclude='*.pkg.tar.*' \
+        -cf - -C "$_checkout" . | tar -xf - -C "$_src"
+    cd "$_src"
+
+    # Daemon (pure-Rust x11rb: no X libraries needed to link).
+    export CARGO_TARGET_DIR="$srcdir/cargo-target"
+    cargo build --release --locked
+
+    # Config GUI (clang on Linux too; vendored ImGui/GLFW sources).
+    cmake -S config-ui -B "$srcdir/config-build" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=clang \
+        -DCMAKE_CXX_COMPILER=clang++ \
+        -DONESHOT_IMGUI_SOURCE_DIR="$srcdir/imgui-$_imgui_ver" \
+        -DONESHOT_GLFW_SOURCE_DIR="$srcdir/glfw-$_glfw_ver"
+    cmake --build "$srcdir/config-build"
+}
+
+package() {
+    local _src="$_checkout"
+    [[ -d "$srcdir/build-src" ]] && _src="$srcdir/build-src"
+    cd "$_src"
+
+    install -Dm755 "$srcdir/cargo-target/release/oneshot" \
+        "$pkgdir/usr/bin/oneshot"
+    cmake --install "$srcdir/config-build" --prefix "$pkgdir/usr"
+
+    install -Dm644 packaging/systemd/oneshot.service \
+        "$pkgdir/usr/lib/systemd/user/oneshot.service"
+    install -Dm644 packaging/oneshot-config.desktop \
+        "$pkgdir/usr/share/applications/oneshot-config.desktop"
+    install -Dm644 packaging/arch/oneshot.png \
+        "$pkgdir/usr/share/icons/hicolor/256x256/apps/oneshot.png"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

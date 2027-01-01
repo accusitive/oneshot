@@ -33,13 +33,22 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pure-Rust X11 bindings (mirrors the `windows` crate on Windows): no
+# libxcb/libX11 to link against, so nothing but a Rust toolchain is
+# needed to build on Linux. Default features are just the core protocol.
+x11rb = "0.14"
+# fork/exec/pipe/localtime/malloc_trim for --daemonize, the save dialog,
+# and the timestamped filenames, instead of hand-written libc FFI.
+libc = "0.2"
+
 [target.'cfg(windows)'.build-dependencies]
-# Embeds installer/oneshot.ico + version info into oneshot.exe (build-time only).
+# Embeds packaging/windows/oneshot.ico + version info into oneshot.exe (build-time only).
 winres = "0.1"
 
-# Platform APIs still go straight to OS libraries that are already loaded
-# (user32/gdi32 on Windows, libxcb on Linux), keeping binary size and idle
-# memory down to the OS libraries' own shared pages.
+# Platform APIs come from the binding crates for each OS (the `windows`
+# crate on Windows, pure-Rust `x11rb` on Linux), keeping the hand-written
+# surface to the non-GUI helpers (fork/exec dialogs).
 
 [profile.release]
 opt-level = 3
