@@ -20,7 +20,7 @@
 # as with most Rust AUR packages.
 
 pkgname=oneshot
-pkgver=0.4.1 # keep in sync with Cargo.toml
+pkgver=0.4.2 # keep in sync with Cargo.toml
 pkgrel=1
 pkgdesc="Lightweight screenshot daemon (global hotkey -> crop overlay -> clipboard/PNG) with oneshot-config GUI"
 arch=('x86_64')

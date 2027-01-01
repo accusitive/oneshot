@@ -28,7 +28,7 @@ if(NOT CMAKE_C_COMPILER)
     endif()
 endif()
 
-project(oneshot_config VERSION 0.4.1 LANGUAGES C CXX)
+project(oneshot_config VERSION 0.4.2 LANGUAGES C CXX)
 # Keep the version above in sync with Cargo.toml (packaging uses it).
 
 set(CMAKE_CXX_STANDARD 17)
