@@ -103,6 +103,14 @@ else()
     set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
     set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
+    # X11 only, like the daemon: GLFW's Wayland support otherwise
+    # hard-fails configure when wayland-scanner is absent (clean
+    # Ubuntu/Arch-chroot builds), for no benefit here. Override
+    # with -DGLFW_BUILD_WAYLAND=ON (needs wayland-scanner and the
+    # wayland-client headers) if ever wanted.
+    if(NOT DEFINED GLFW_BUILD_WAYLAND)
+        set(GLFW_BUILD_WAYLAND OFF CACHE BOOL "" FORCE)
+    endif()
     if(ONESHOT_GLFW_SOURCE_DIR)
         FetchContent_Declare(glfw SOURCE_DIR "${ONESHOT_GLFW_SOURCE_DIR}")
         FetchContent_MakeAvailable(glfw)
