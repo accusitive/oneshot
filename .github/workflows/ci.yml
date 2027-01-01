@@ -109,26 +109,54 @@ jobs:
           # No zenity/kdialog on PATH for the daemon: Ctrl+S must fall
           # back to saving straight into --save-dir.
           env PATH="$PWD/empty-path" ./target/release/oneshot \
-            --key f9 --save-dir "$PWD/shots" &
+            --key f9 --save-dir "$PWD/shots" >daemon.log 2>&1 &
           DAEMON=$!
-          cleanup() { kill $DAEMON $XVFB 2>/dev/null || true; }
+          cleanup() { cat daemon.log 2>/dev/null || true; kill $DAEMON $XVFB 2>/dev/null || true; }
           trap cleanup EXIT
           sleep 1
           kill -0 $DAEMON
-          xdotool key F9; sleep 0.6
+          # Press F9 until the fullscreen overlay actually appears.
+          # Fixed sleeps race daemon startup/grabbing on a loaded
+          # runner (a press before the grab lands is simply lost);
+          # extra F9 presses are ignored while the overlay is open.
+          # Baseline visible-window count (the root window alone);
+          # the overlay appearing raises it by one.
+          base_windows=$(xdotool search --onlyvisible "" getwindowgeometry %@ 2>/dev/null | awk '/^Window/{c++} END{print c+0}')
+          wait_overlay() {
+            for _ in $(seq 1 40); do
+              local n
+              n=$(xdotool search --onlyvisible "" getwindowgeometry %@ 2>/dev/null | awk '/^Window/{c++} END{print c+0}')
+              if [ "$n" -gt "$base_windows" ]; then
+                return 0
+              fi
+              xdotool key F9 >/dev/null 2>&1 || true
+              sleep 0.25
+            done
+            echo "overlay window never appeared" >&2
+            return 1
+          }
+          wait_overlay
           xdotool mousemove --sync 100 100; xdotool mousedown 1; sleep 0.2
           xdotool mousemove --sync 400 300; sleep 0.2
           xdotool mouseup 1; sleep 0.3
-          xdotool key Return; sleep 0.6
+          xdotool key Return; sleep 0.3
+          for _ in $(seq 1 20); do
+            timeout 5 xclip -selection clipboard -t TARGETS -o 2>/dev/null | grep -qx image/png && break
+            sleep 0.25
+          done
           timeout 10 xclip -selection clipboard -t TARGETS -o | grep -x image/png
           timeout 10 xclip -selection clipboard -t image/png -o > clip.png
           python3 -c "import struct;d=open('clip.png','rb').read();assert d[:8]==b'\\x89PNG\\r\\n\\x1a\\n',d[:8];assert struct.unpack('>II',d[16:24])==(300,200),struct.unpack('>II',d[16:24])"
           # Full-screen Ctrl+S save to the fallback path.
-          xdotool key F9; sleep 0.6
-          xdotool key ctrl+s; sleep 1
+          wait_overlay
+          xdotool key ctrl+s
+          for _ in $(seq 1 20); do
+            ls shots/*.png >/dev/null 2>&1 && break
+            sleep 0.25
+          done
           ls shots/*.png
           python3 -c "import struct,glob;f=sorted(glob.glob('shots/*.png'))[-1];d=open(f,'rb').read();assert struct.unpack('>II',d[16:24])==(1280,1024),struct.unpack('>II',d[16:24])"
           # Esc cancels an overlay; the daemon keeps running.
-          xdotool key F9; sleep 0.6
+          wait_overlay
           xdotool key Escape; sleep 0.4
           kill -0 $DAEMON
