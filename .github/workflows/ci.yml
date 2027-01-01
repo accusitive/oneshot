@@ -120,13 +120,14 @@ jobs:
           # runner (a press before the grab lands is simply lost);
           # extra F9 presses are ignored while the overlay is open.
           # Baseline visible-window count (the root window alone);
-          # the overlay appearing raises it by one.
-          base_windows=$(xdotool search --onlyvisible "" getwindowgeometry %@ 2>/dev/null | awk '/^Window/{c++} END{print c+0}')
+          # the overlay appearing raises it by one. (Plain ID list
+          # only — chained-command syntax differs across xdotool
+          # versions, Ubuntu's is old.)
+          win_count() { xdotool search --onlyvisible "" 2>/dev/null | awk 'END{print NR+0}'; }
+          base_windows=$(win_count)
           wait_overlay() {
             for _ in $(seq 1 40); do
-              local n
-              n=$(xdotool search --onlyvisible "" getwindowgeometry %@ 2>/dev/null | awk '/^Window/{c++} END{print c+0}')
-              if [ "$n" -gt "$base_windows" ]; then
+              if [ "$(win_count)" -gt "$base_windows" ]; then
                 return 0
               fi
               xdotool key F9 >/dev/null 2>&1 || true
