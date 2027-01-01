@@ -82,6 +82,12 @@ struct ConfigUiState {
     std::function<void(ImTextureID)> destroy_texture;
     RecentScreenshots::CopyFn copy_screenshot;
     std::function<bool(const std::string &, std::string &)> reveal_screenshot;
+    // Begin a native drag of the image file out of the panel (so it
+    // can be dropped on Telegram/Discord/Explorer...). Called on
+    // the UI thread once a thumbnail press turns into a drag past
+    // the threshold; runs the OS drag loop, so it only returns
+    // when the drag ends. Unset on platforms without drag-out.
+    std::function<void(const std::string &)> drag_image_out;
 
     // One row of the filmstrip. `pending_rgba` holds a decoded
     // thumbnail waiting for its per-frame upload slot.
@@ -110,6 +116,9 @@ struct ConfigUiState {
     float recent_scroll_target = -1.0f; // smooth-scroll destination
     float recent_scroll_applied = -1.0f; // last scroll X we set/synced
     bool recent_copy_pending = false;
+    int recent_press_index = -1; // cell a left press started on, or -1
+    ImVec2 recent_press_start{}; // mouse position at that press
+    bool recent_external_dragging = false; // native drag already launched
     std::string recent_status; // transient copy feedback under the strip
     bool recent_status_ok = false;
     double recent_status_until = 0.0;

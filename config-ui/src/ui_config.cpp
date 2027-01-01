@@ -517,6 +517,26 @@ void DrawRecentScreenshots(ConfigUiState &state) {
         ImGui::InvisibleButton("##cell", ImVec2(kRecentCellW, cellH));
         const bool hovered = ImGui::IsItemHovered();
 
+        // Drag-out: a left press on the cell that moves past a small
+        // threshold hands the file to the platform's native drag
+        // loop (Telegram/Discord/Explorer targets accept it).
+        if (ImGui::IsItemActivated()) {
+            state.recent_press_index = i;
+            state.recent_press_start = ImGui::GetIO().MousePos;
+            state.recent_external_dragging = false;
+        }
+        if (hovered && state.drag_image_out)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (state.drag_image_out && state.recent_press_index == i &&
+            ImGui::IsItemActive() && !state.recent_external_dragging) {
+            const ImVec2 delta(ImGui::GetIO().MousePos.x - state.recent_press_start.x,
+                               ImGui::GetIO().MousePos.y - state.recent_press_start.y);
+            if (std::sqrt(delta.x * delta.x + delta.y * delta.y) > 8.0f) {
+                state.recent_external_dragging = true;
+                state.drag_image_out(entry.info.path);
+            }
+        }
+
         if (ImGui::BeginPopupContextItem("##shotctx")) {
             if (ImGui::MenuItem("Copy image")) {
                 state.recent.RequestCopy(entry.info.path);
@@ -549,6 +569,8 @@ void DrawRecentScreenshots(ConfigUiState &state) {
             if (!entry.info.display_datetime.empty())
                 ImGui::TextDisabled("%s", entry.info.display_datetime.c_str());
             ImGui::TextDisabled("%s", entry.info.path.c_str());
+            if (state.drag_image_out)
+                ImGui::TextDisabled("Drag into another app to share");
             ImGui::EndTooltip();
         }
 
@@ -591,6 +613,11 @@ void DrawRecentScreenshots(ConfigUiState &state) {
         ImGui::PopID();
     }
     PopControls();
+
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        state.recent_press_index = -1;
+        state.recent_external_dragging = false;
+    }
 
     // Reserve the full content width even though only the visible
     // cells were drawn, so the scrollbar range covers every entry.

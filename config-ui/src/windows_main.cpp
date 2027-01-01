@@ -1033,50 +1033,56 @@ void DestroyThumbTexture(ImTextureID id) {
     srv->Release();
 }
 
-// Worker-thread clipboard copy: decode the PNG, build a bottom-up
-// CF_DIB (the format every paste target understands) plus the raw
-// bytes under the registered "PNG" format, then hand both to the
-// system clipboard (which owns the memory after a successful set).
-bool CopyPngToClipboard(const std::string &path, std::string &error) {
+// Decode the PNG and wrap it as a bottom-up CF_DIB in a movable
+// global block (ownership passes to the caller). Shared by the
+// clipboard copy and the drag-out data object.
+HGLOBAL BuildPngDibHGlobal(const std::string &path, std::string &error) {
     int w = 0, h = 0;
     std::vector<uint8_t> rgba;
-    if (!DecodePngFileToRgba(path, w, h, rgba, error)) return false;
-
+    if (!DecodePngFileToRgba(path, w, h, rgba, error)) return nullptr;
     const size_t stride = static_cast<size_t>(w) * 4;
     const size_t dibSize = sizeof(BITMAPINFOHEADER) + stride * static_cast<size_t>(h);
     HGLOBAL hDib = GlobalAlloc(GMEM_MOVEABLE, dibSize);
     if (!hDib) {
         error = "Couldn't allocate the clipboard image.";
-        return false;
+        return nullptr;
     }
-    {
-        auto *bih = static_cast<BITMAPINFOHEADER *>(GlobalLock(hDib));
-        if (!bih) {
-            GlobalFree(hDib);
-            error = "Couldn't allocate the clipboard image.";
-            return false;
-        }
-        std::memset(bih, 0, sizeof(BITMAPINFOHEADER));
-        bih->biSize = sizeof(BITMAPINFOHEADER);
-        bih->biWidth = w;
-        bih->biHeight = h; // positive: bottom-up rows, the classic CF_DIB layout
-        bih->biPlanes = 1;
-        bih->biBitCount = 32;
-        bih->biCompression = BI_RGB;
-        bih->biSizeImage = static_cast<DWORD>(stride * static_cast<size_t>(h));
-        uint8_t *dst = reinterpret_cast<uint8_t *>(bih + 1);
-        for (int y = 0; y < h; y++) {
-            const uint8_t *srcRow = &rgba[static_cast<size_t>(y) * stride];
-            uint8_t *dstRow = dst + static_cast<size_t>(h - 1 - y) * stride;
-            for (int x = 0; x < w; x++) {
-                dstRow[x * 4 + 0] = srcRow[x * 4 + 2]; // B
-                dstRow[x * 4 + 1] = srcRow[x * 4 + 1]; // G
-                dstRow[x * 4 + 2] = srcRow[x * 4 + 0]; // R
-                dstRow[x * 4 + 3] = 255;
-            }
-        }
-        GlobalUnlock(hDib);
+    auto *bih = static_cast<BITMAPINFOHEADER *>(GlobalLock(hDib));
+    if (!bih) {
+        GlobalFree(hDib);
+        error = "Couldn't allocate the clipboard image.";
+        return nullptr;
     }
+    std::memset(bih, 0, sizeof(BITMAPINFOHEADER));
+    bih->biSize = sizeof(BITMAPINFOHEADER);
+    bih->biWidth = w;
+    bih->biHeight = h; // positive: bottom-up rows, the classic CF_DIB layout
+    bih->biPlanes = 1;
+    bih->biBitCount = 32;
+    bih->biCompression = BI_RGB;
+    bih->biSizeImage = static_cast<DWORD>(stride * static_cast<size_t>(h));
+    uint8_t *dst = reinterpret_cast<uint8_t *>(bih + 1);
+    for (int y = 0; y < h; y++) {
+        const uint8_t *srcRow = &rgba[static_cast<size_t>(y) * stride];
+        uint8_t *dstRow = dst + static_cast<size_t>(h - 1 - y) * stride;
+        for (int x = 0; x < w; x++) {
+            dstRow[x * 4 + 0] = srcRow[x * 4 + 2]; // B
+            dstRow[x * 4 + 1] = srcRow[x * 4 + 1]; // G
+            dstRow[x * 4 + 2] = srcRow[x * 4 + 0]; // R
+            dstRow[x * 4 + 3] = 255;
+        }
+    }
+    GlobalUnlock(hDib);
+    return hDib;
+}
+
+// Worker-thread clipboard copy: decode the PNG, build a bottom-up
+// CF_DIB (the format every paste target understands) plus the raw
+// bytes under the registered "PNG" format, then hand both to the
+// system clipboard (which owns the memory after a successful set).
+bool CopyPngToClipboard(const std::string &path, std::string &error) {
+    HGLOBAL hDib = BuildPngDibHGlobal(path, error);
+    if (!hDib) return false;
 
     HGLOBAL hPng = nullptr;
     const UINT pngFormat = RegisterClipboardFormatW(L"PNG");
@@ -1119,6 +1125,265 @@ bool CopyPngToClipboard(const std::string &path, std::string &error) {
     if (hPng) GlobalFree(hPng);
     if (!ok) error = "Couldn't copy the image to the clipboard.";
     return ok;
+}
+
+// Drag-out source: offers the screenshot as a file list (what
+// chat apps and Explorer accept for a dropped image), the raw PNG
+// bytes, and a CF_DIB. Image data is rendered only when the drop
+// target asks for it (GetData), so starting the drag itself is
+// just the file path -- no decode on the UI thread up front.
+class ThumbFormatEnum : public IEnumFORMATETC {
+  public:
+    explicit ThumbFormatEnum(std::vector<FORMATETC> formats)
+        : formats_(std::move(formats)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        if (riid == IID_IUnknown || riid == IID_IEnumFORMATETC) {
+            *ppv = static_cast<IEnumFORMATETC *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&refs_));
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = static_cast<ULONG>(InterlockedDecrement(&refs_));
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE Next(ULONG count, FORMATETC *formats,
+                                   ULONG *fetched) override {
+        if (!formats) return E_INVALIDARG;
+        ULONG done = 0;
+        while (done < count && index_ < formats_.size()) {
+            formats[done] = formats_[index_];
+            formats[done].ptd = nullptr;
+            done++;
+            index_++;
+        }
+        if (fetched) *fetched = done;
+        return done == count ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Skip(ULONG count) override {
+        if (count > formats_.size() - index_) {
+            index_ = formats_.size();
+            return S_FALSE;
+        }
+        index_ += count;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Reset() override {
+        index_ = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Clone(IEnumFORMATETC **ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        auto *copy = new ThumbFormatEnum(formats_);
+        copy->index_ = index_;
+        *ppv = copy;
+        return S_OK;
+    }
+
+  private:
+    long refs_ = 1;
+    size_t index_ = 0;
+    std::vector<FORMATETC> formats_;
+};
+
+class ThumbDataObject : public IDataObject {
+  public:
+    explicit ThumbDataObject(std::string path) : path_(std::move(path)) {
+        png_format_ = RegisterClipboardFormatW(L"PNG");
+        formats_.push_back({CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
+        if (png_format_ != 0) {
+            formats_.push_back({static_cast<CLIPFORMAT>(png_format_), nullptr,
+                                DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
+        }
+        formats_.push_back({CF_DIB, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        if (riid == IID_IUnknown || riid == IID_IDataObject) {
+            *ppv = static_cast<IDataObject *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&refs_));
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = static_cast<ULONG>(InterlockedDecrement(&refs_));
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC *fmt, STGMEDIUM *medium) override {
+        // tymed 0 means "any storage medium" to some callers; we
+        // always hand back global memory.
+        if (!fmt || !medium || fmt->dwAspect != DVASPECT_CONTENT ||
+            (fmt->tymed != 0 && fmt->tymed != TYMED_HGLOBAL) || fmt->ptd != nullptr)
+            return DV_E_FORMATETC;
+        HGLOBAL block = nullptr;
+        if (fmt->cfFormat == CF_HDROP) {
+            block = BuildDropFiles();
+        } else if (fmt->cfFormat == CF_DIB) {
+            std::string error;
+            block = BuildPngDibHGlobal(path_, error);
+        } else if (png_format_ != 0 && fmt->cfFormat == png_format_) {
+            block = BuildPngBytes();
+        }
+        if (!block) return DV_E_FORMATETC;
+        medium->tymed = TYMED_HGLOBAL;
+        medium->hGlobal = block;
+        medium->pUnkForRelease = nullptr;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC *, STGMEDIUM *) override {
+        return DATA_E_FORMATETC;
+    }
+    HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC *fmt) override {
+        if (!fmt || fmt->dwAspect != DVASPECT_CONTENT ||
+            (fmt->tymed != 0 && (fmt->tymed & TYMED_HGLOBAL) == 0))
+            return DV_E_FORMATETC;
+        for (const FORMATETC &f : formats_)
+            if (f.cfFormat == fmt->cfFormat) return S_OK;
+        return DV_E_FORMATETC;
+    }
+    HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC *, FORMATETC *) override {
+        return DATA_E_FORMATETC;
+    }
+    HRESULT STDMETHODCALLTYPE SetData(FORMATETC *, STGMEDIUM *, BOOL) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD direction,
+                                            IEnumFORMATETC **ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        if (direction != DATADIR_GET) return E_NOTIMPL;
+        *ppv = new ThumbFormatEnum(formats_);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC *, DWORD, IAdviseSink *,
+                                      DWORD *) override {
+        return OLE_E_ADVISENOTSUPPORTED;
+    }
+    HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA **) override {
+        return OLE_E_ADVISENOTSUPPORTED;
+    }
+
+  private:
+    HGLOBAL BuildDropFiles() {
+        // The DROPFILES header (shlobj_core.h; spelled out here to
+        // avoid pulling in all of shlobj.h): offset, point, then the
+        // fNC/fWide flags -- 20 bytes, unchanged for decades.
+        struct DropFilesHeader {
+            DWORD pFiles;
+            POINT pt;
+            BOOL fNC;
+            BOOL fWide;
+        };
+        const std::wstring wide = Widen(path_);
+        const size_t bytes = sizeof(DropFilesHeader) + (wide.size() + 2) * sizeof(wchar_t);
+        HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+        if (!block) return nullptr;
+        auto *files = static_cast<DropFilesHeader *>(GlobalLock(block));
+        if (!files) {
+            GlobalFree(block);
+            return nullptr;
+        }
+        files->pFiles = sizeof(DropFilesHeader);
+        files->fWide = TRUE;
+        // pt stays {0,0}; the zero-filled tail gives the required
+        // double-null termination after the path's own null.
+        std::memcpy(reinterpret_cast<uint8_t *>(files) + sizeof(DropFilesHeader),
+                    wide.c_str(), wide.size() * sizeof(wchar_t));
+        GlobalUnlock(block);
+        return block;
+    }
+    HGLOBAL BuildPngBytes() {
+        std::ifstream in(path_, std::ios::binary);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+        if (bytes.empty()) return nullptr;
+        HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+        if (!block) return nullptr;
+        void *dst = GlobalLock(block);
+        if (!dst) {
+            GlobalFree(block);
+            return nullptr;
+        }
+        std::memcpy(dst, bytes.data(), bytes.size());
+        GlobalUnlock(block);
+        return block;
+    }
+
+    long refs_ = 1;
+    std::string path_;
+    UINT png_format_ = 0;
+    std::vector<FORMATETC> formats_;
+};
+
+// Minimal drop source: standard cancel-on-Esc / drop-on-release
+// continuation, default cursor feedback.
+class ThumbDropSource : public IDropSource {
+  public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        if (riid == IID_IUnknown || riid == IID_IDropSource) {
+            *ppv = static_cast<IDropSource *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&refs_));
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = static_cast<ULONG>(InterlockedDecrement(&refs_));
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL escaped,
+                                                DWORD keyState) override {
+        if (escaped) return DRAGDROP_S_CANCEL;
+        if ((keyState & MK_LBUTTON) == 0) return DRAGDROP_S_DROP;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override {
+        return DRAGDROP_S_USEDEFAULTCURSORS;
+    }
+
+  private:
+    long refs_ = 1;
+};
+
+// Runs the native OLE drag loop for one screenshot file. Called on
+// the UI thread from the thumbnail's drag detection; returns when
+// the drag ends (dropped or cancelled). The drag loop pumps its own
+// messages, so the window just sits still until then -- standard
+// native-drag behavior.
+void BeginExternalImageDrag(const std::string &path) {
+    // DoDragDrop needs OLE initialized on this thread. wWinMain
+    // initializes COM at startup, but something in the process
+    // balances that away again (observed: DoDragDrop then fails
+    // with CO_E_NOTINITIALIZED), so initialize here too --
+    // OleInitialize is S_FALSE when already in, and we only pair
+    // an uninitialize with an S_OK.
+    const HRESULT initHr = OleInitialize(nullptr);
+    auto *obj = new ThumbDataObject(path);
+    auto *src = new ThumbDropSource();
+    DWORD effect = DROPEFFECT_NONE;
+    DoDragDrop(obj, src, DROPEFFECT_COPY, &effect);
+    src->Release();
+    obj->Release();
+    if (initHr == S_OK) OleUninitialize();
 }
 
 bool RevealInExplorer(const std::string &path, std::string &error) {
@@ -1314,6 +1579,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     ui.reveal_screenshot = [](const std::string &p, std::string &error) {
         return RevealInExplorer(p, error);
     };
+    ui.drag_image_out = [](const std::string &p) { BeginExternalImageDrag(p); };
 
     // Seed the clean desktop texture while hidden, then show the window.
     g_app.SeedCleanDesktop();
