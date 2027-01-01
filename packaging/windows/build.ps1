@@ -54,16 +54,21 @@ try {
             cmake -S "$root\config-ui" -B "$root\target\config-ui"
         }
         if ($LASTEXITCODE -ne 0) { throw "cmake configure for config-ui failed" }
-        # Debug and Release share bin\oneshot-config.exe; force a fresh
-        # Release link so a stale Debug exe can never be packaged.
-        Remove-Item "$root\target\config-ui\bin\oneshot-config.exe" -Force -ErrorAction SilentlyContinue
+        # Force a fresh link so a stale exe from an earlier build (or a
+        # different generator) can never be packaged. Single-config
+        # generators (Ninja) put the exe in bin\, multi-config ones
+        # (Visual Studio) in bin\<Config>\.
+        $builtConfigExe = "$root\target\config-ui\bin\oneshot-config.exe"
+        $builtConfigExeRelease = "$root\target\config-ui\bin\Release\oneshot-config.exe"
+        Remove-Item $builtConfigExe, $builtConfigExeRelease -Force -ErrorAction SilentlyContinue
         if ($useClang) {
             cmake --build "$root\target\config-ui"
         } else {
             cmake --build "$root\target\config-ui" --config Release
         }
         if ($LASTEXITCODE -ne 0) { throw "config-ui build failed" }
-        Copy-Item "$root\target\config-ui\bin\oneshot-config.exe" $configExe -Force
+        if (-not (Test-Path $builtConfigExe)) { $builtConfigExe = $builtConfigExeRelease }
+        Copy-Item $builtConfigExe $configExe -Force
     }
     if (-not (Test-Path $configExe)) {
         throw "target\release\oneshot-config.exe not found after config-ui build"
