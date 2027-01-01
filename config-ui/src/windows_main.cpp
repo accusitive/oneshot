@@ -1093,10 +1093,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     // CAPTURE=1 opts out (for screenshots/sharing): external captures
     // can see the window, and the backdrop uses the masked fallback.
     bool allowCapture = false;
-    if (char *ac = nullptr;
-        _dupenv_s(&ac, nullptr, "ONESHOT_GLASS_ALLOW_CAPTURE") == 0 && ac) {
+    // std::getenv, not _dupenv_s: the latter is UCRT-only and missing
+    // from the old MSVCRT that Ubuntu's MinGW-w64 targets.
+    if (const char *ac = std::getenv("ONESHOT_GLASS_ALLOW_CAPTURE")) {
         allowCapture = ac[0] && ac[0] != '0';
-        free(ac);
     }
     g_app.allowCapture = allowCapture;
     g_app.excludeFromCapture =
