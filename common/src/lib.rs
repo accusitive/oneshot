@@ -15,6 +15,8 @@
 
 use std::path::PathBuf;
 
+pub mod update;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Key {
     Char(u8), // ASCII, uppercase for letters

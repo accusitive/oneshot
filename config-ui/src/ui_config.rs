@@ -17,6 +17,7 @@ use imgui::{
 use crate::config_file::{trim, Settings};
 use oneshot_common::{parse_hotkey, GlassStyle};
 use crate::recent_screenshots::{CopyFn, RecentScreenshots, ScreenshotEntryInfo};
+use crate::updater::{StatusKind, Updater};
 
 /// A glass panel rectangle, filled in by `draw_config_ui`. The
 /// platform layer draws the liquid-glass shader into it before
@@ -163,6 +164,8 @@ pub struct ConfigUiState {
     pub recent_status: String, // transient copy feedback under the strip
     pub recent_status_ok: bool,
     pub recent_status_until: f64,
+
+    pub updater: Updater,
 }
 
 impl ConfigUiState {
@@ -204,6 +207,7 @@ impl ConfigUiState {
             recent_status: String::new(),
             recent_status_ok: false,
             recent_status_until: 0.0,
+            updater: Updater::new(),
         }
     }
 
@@ -1216,6 +1220,10 @@ pub fn draw_config_ui(
 ) {
     glass_rects.clear();
     poll_recent_screenshots(ui, state, services); // worker results in; uploads bounded/frame
+    if state.updater.poll() {
+        // Installer launched; exit so it can replace the binaries.
+        state.request_close = true;
+    }
 
     // Resolve hotkey recording before any widget consumes the keys.
     // An Escape that cancels recording must not fall through to the
@@ -1451,13 +1459,15 @@ fn draw_panel(
     draw_checkbox(ui, services, "Check for updates daily", &mut state.check_updates);
     if !state.check_updates {
         #[cfg(windows)]
-        let hint = "Off also hides the tray menu item.";
+        let hint = "Off hides the Check for updates button and tray item.";
         #[cfg(not(windows))]
         let hint = "Update checks are Windows-only; ignored on Linux.";
         let pos = ui.cursor_screen_pos();
         let _c = push_controls(ui, light_at(services, pos, ui.calc_text_size(hint)));
         ui.text_disabled(hint);
     }
+    ui.spacing();
+    draw_update_controls(ui, state, services);
 
     draw_recent_screenshots(ui, state, services);
 
@@ -1555,6 +1565,107 @@ fn draw_panel(
         size: ui.window_size(),
         radius: PANEL_RADIUS,
     });
+}
+
+fn draw_update_controls(ui: &Ui, state: &mut ConfigUiState, services: &PlatformServices) {
+    let busy = state.updater.checking || state.updater.downloading;
+    let has_update = state.updater.available.is_some();
+    let show_check = state.check_updates;
+
+    let version_text = format!(
+        "Version {}",
+        oneshot_common::update::current_version_str()
+    );
+    {
+        let pos = ui.cursor_screen_pos();
+        let _c = push_controls(
+            ui,
+            light_at(services, pos, ui.calc_text_size(&version_text)),
+        );
+        ui.text(&version_text);
+    }
+    if show_check {
+        ui.same_line();
+        let label = if state.updater.checking {
+            "Checking..."
+        } else {
+            "Check for updates"
+        };
+        let width = small_button_size(ui, "Check for updates")[0]
+            .max(small_button_size(ui, "Checking...")[0]);
+        let size = [width, ui.frame_height()];
+        let pos = ui.cursor_screen_pos();
+        let _c = push_controls(ui, light_at(services, pos, size));
+        let clicked = {
+            let _disabled = ui.begin_disabled(busy);
+            ui.button_with_size(label, size)
+        };
+        if clicked && !busy {
+            state.updater.start_check();
+        }
+    }
+    ui.same_line();
+    let update_label = if state.updater.downloading {
+        "Updating..."
+    } else {
+        "Update"
+    };
+    let width = small_button_size(ui, "Updating...")[0]
+        .max(small_button_size(ui, "Update")[0]);
+    let size = [width, ui.frame_height()];
+    let pos = ui.cursor_screen_pos();
+    let _c = push_controls(ui, light_at(services, pos, size));
+    let clicked = {
+        let _disabled = ui.begin_disabled(busy || !has_update);
+        ui.button_with_size(update_label, size)
+    };
+    if clicked && !busy && state.updater.available.is_some() {
+        state.updater.start_install();
+    }
+
+    if !state.updater.status.is_empty() {
+        let status = state.updater.status.clone();
+        match state.updater.status_kind {
+            StatusKind::Info => {
+                let pos = ui.cursor_screen_pos();
+                let _c = push_controls(
+                    ui,
+                    light_at(services, pos, ui.calc_text_size(&status)),
+                );
+                ui.text_disabled(&status);
+            }
+            StatusKind::Available => {
+                let color = accent_at(
+                    ui,
+                    services,
+                    [0.45, 0.75, 1.0, 1.0],
+                    [0.10, 0.35, 0.80, 1.0],
+                    &status,
+                );
+                ui.text_colored(color, &status);
+            }
+            StatusKind::Success => {
+                let color = accent_at(
+                    ui,
+                    services,
+                    [0.45, 0.85, 0.50, 1.0],
+                    [0.15, 0.50, 0.20, 1.0],
+                    &status,
+                );
+                ui.text_colored(color, &status);
+            }
+            StatusKind::Error => {
+                let color = accent_at(
+                    ui,
+                    services,
+                    [1.0, 0.45, 0.40, 1.0],
+                    [0.85, 0.15, 0.10, 1.0],
+                    &status,
+                );
+                ui.text_colored(color, &status);
+            }
+        }
+    }
 }
 
 fn draw_checkbox(ui: &Ui, services: &PlatformServices, label: &str, value: &mut bool) {

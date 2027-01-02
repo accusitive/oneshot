@@ -12,11 +12,12 @@ instantly → drag to select a region →
 | `Esc`            | Cancel                                             |
 | Right-click      | Clear the selection (again to cancel)              |
 
-On Windows it lives in the system tray (double-click the tray icon, or use
-its menu to screenshot/quit). Right-click the tray icon → **Configure…**
-opens the settings window (`oneshot-config.exe`, shipped next to
-`oneshot.exe` by the installer) for the hotkeys, save directory,
-update checks, and autostart; saving there reloads the running daemon live.
+On Windows it lives in the system tray: left-click the tray icon (or
+right-click → **Configure…**) to open the settings window
+(`oneshot-config.exe`, shipped next to `oneshot.exe` by the installer) for
+the hotkeys, save directory, update checks, version/update controls, and
+autostart. Double-click the tray icon (or use its menu) to take a
+screenshot; saving in the settings window reloads the running daemon live.
 On Linux the same settings window is `oneshot-config` (a normal X11
 window; the Arch package installs a desktop entry for it) — saving
 there also reloads the running daemon live (via `SIGUSR1`). The
@@ -58,10 +59,13 @@ so SmartScreen may warn: **More info → Run anyway**.
 **Updates:** the tray app checks GitHub Releases once a day (and whenever
 you choose *Check for updates* in the tray menu, or run
 `oneshot --check-update`). When a newer release exists it adds an
-*Update oneshot to v…* tray-menu item and shows a balloon; clicking the
-tray icon (or the menu item) downloads the installer, verifies its
-SHA-256 against the release manifest, and installs it — oneshot closes
-and restarts as part of the upgrade.
+*Update oneshot to v…* tray-menu item and shows a balloon. The settings
+window shows the current version and has the same *Check for updates* and
+*Update* controls. Choosing the tray-menu update item or *Update* in the
+settings window (left-click the tray icon to open it when an update is
+pending) downloads the installer, verifies its SHA-256 against the release
+manifest, and installs it — oneshot closes and restarts as part of the
+upgrade.
 
 ```sh
 oneshot [--key <spec>] [--save-dir <dir>] [--daemonize] [--no-check-update]

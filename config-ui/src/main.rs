@@ -16,6 +16,7 @@
 mod config_file;
 mod recent_screenshots;
 mod ui_config;
+mod updater;
 
 #[cfg(windows)]
 mod windows;
@@ -39,6 +40,10 @@ pub struct Args {
     pub frames: i64,
     pub anchor_x: i32,
     pub anchor_y: i32,
+    /// Update the tray daemon already discovered, forwarded via
+    /// `--update-version` / `--update-sha256` so the configurator's
+    /// Update button mirrors the tray menu without a re-check.
+    pub pending_update: Option<oneshot_common::update::UpdateInfo>,
 }
 
 fn parse_args<I: Iterator<Item = String>>(args: I) -> Args {
@@ -46,7 +51,10 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Args {
         frames: -1,
         anchor_x: -1,
         anchor_y: -1,
+        pending_update: None,
     };
+    let mut update_version: Option<String> = None;
+    let mut update_sha256: Option<String> = None;
     for a in args {
         if let Some(v) = a.strip_prefix("--frames=") {
             out.frames = v.parse().unwrap_or(-1);
@@ -54,8 +62,23 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Args {
             out.anchor_x = v.parse().unwrap_or(-1);
         } else if let Some(v) = a.strip_prefix("--anchor-y=") {
             out.anchor_y = v.parse().unwrap_or(-1);
+        } else if let Some(v) = a.strip_prefix("--update-version=") {
+            update_version = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--update-sha256=") {
+            update_sha256 = Some(v.to_string());
         }
         // --anchor-x/--anchor-y accepted and ignored on Linux (see header).
+    }
+    if let (Some(v), Some(sha)) = (update_version, update_sha256) {
+        if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Some(version) = oneshot_common::update::parse_version(&v) {
+                out.pending_update = Some(oneshot_common::update::UpdateInfo {
+                    version,
+                    version_str: format!("{}.{}.{}", version.0, version.1, version.2),
+                    sha256: sha.to_ascii_lowercase(),
+                });
+            }
+        }
     }
     out
 }
@@ -276,6 +299,9 @@ impl<B: Backend> ApplicationHandler for App<B> {
         let services = self.backend.as_mut().unwrap().services(&window);
         let mut state = ui_config::ConfigUiState::new();
         state.init_from_settings(config_file::load_settings(&oneshot_common::config_dir()));
+        if let Some(info) = self.args.pending_update.clone() {
+            state.updater.set_available(info);
+        }
         if let Some(copy) = &services.copy_screenshot {
             state.recent.set_copy_fn(copy.clone());
         }

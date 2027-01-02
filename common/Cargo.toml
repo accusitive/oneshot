@@ -1,10 +1,18 @@
 [package]
 name = "oneshot-common"
 # Keep in sync with the root Cargo.toml (packaging uses it).
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 description = "Code shared by the oneshot daemon and its settings window (currently the config.ini parser)"
 license = "MIT"
 
 [lib]
 name = "oneshot_common"
+
+[target.'cfg(windows)'.dependencies]
+# WinHTTP for the shared self-updater (manifest + installer fetch), so
+# the daemon and settings window do not carry copies of the networking.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+] }

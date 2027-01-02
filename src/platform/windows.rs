@@ -52,9 +52,9 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL,
-    VK_ESCAPE, VK_RETURN,
+    GetDoubleClickTime, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus,
+    UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
@@ -63,15 +63,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, HCURSOR, HICON, HWND_MESSAGE, HWND_TOPMOST,
-    ICONINFO, IDC_CROSS, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetSystemMetrics, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    HCURSOR, HICON, HWND_MESSAGE, HWND_TOPMOST, ICONINFO, IDC_CROSS, MF_SEPARATOR, MF_STRING, MSG,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use oneshot::config::{Config, Hotkey, Key};
@@ -89,6 +88,7 @@ const ID_CONFIGURE: usize = 1005;
 // WM_RELOAD_CONFIG (posted by oneshot-config after a save) lives in
 // oneshot_common so both programs agree on the value.
 const TRAY_ID: u32 = 1;
+const TRAY_CLICK_TIMER_ID: usize = 1;
 
 struct Capture {
     dc: HDC,
@@ -128,6 +128,9 @@ struct WinState {
     hotkey_ids: Vec<i32>,
     /// A downloaded-manifest update waiting for the user to install it.
     update: Option<crate::update::UpdateInfo>,
+    /// Set by a tray double-click so the WM_LBUTTONUP that follows it
+    /// does not arm the single-click (configure) timer again.
+    suppress_tray_lbutton_up: bool,
 }
 
 static mut STATE: Option<Box<WinState>> = None;
@@ -1077,11 +1080,16 @@ fn launch_configure(anchor: POINT) {
         );
         return;
     };
-    match std::process::Command::new(&exe)
-        .arg(format!("--anchor-x={}", anchor.x))
-        .arg(format!("--anchor-y={}", anchor.y))
-        .spawn()
-    {
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg(format!("--anchor-x={}", anchor.x))
+        .arg(format!("--anchor-y={}", anchor.y));
+    if let Some(info) = state().update.as_ref() {
+        // Mirror the tray's pending update in the configurator so its
+        // Update button is ready without another manifest fetch.
+        cmd.arg(format!("--update-version={}", info.version_str))
+            .arg(format!("--update-sha256={}", info.sha256));
+    }
+    match cmd.spawn() {
         Ok(_) => {}
         Err(e) => debug_log(&format!("oneshot: failed to launch oneshot-config: {e}")),
     }
@@ -1196,18 +1204,48 @@ unsafe extern "system" fn tray_proc(
         }
         WM_TRAY_MSG => {
             match lp.0 as u32 {
-                WM_LBUTTONDBLCLK => trigger_capture(),
-                // A single click installs a pending update (the balloon
-                // that announced it tells the user to click the icon);
-                // with no update pending a single click does nothing.
+                WM_LBUTTONDBLCLK => {
+                    // Double click still takes a screenshot. Cancel the
+                    // pending single-click timer and ignore the second
+                    // button-up that follows this message.
+                    state().suppress_tray_lbutton_up = true;
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TRAY_CLICK_TIMER_ID);
+                    }
+                    trigger_capture();
+                }
+                // A single left click opens the configurator, delayed by
+                // the double-click interval so a double click only
+                // captures instead of also opening the window.
                 WM_LBUTTONUP => {
-                    if state().update.is_some() {
-                        start_update_install();
+                    let st = state();
+                    if st.suppress_tray_lbutton_up {
+                        st.suppress_tray_lbutton_up = false;
+                    } else {
+                        unsafe {
+                            let _ = SetTimer(
+                                Some(hwnd),
+                                TRAY_CLICK_TIMER_ID,
+                                GetDoubleClickTime(),
+                                None,
+                            );
+                        }
                     }
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TRAY_CLICK_TIMER_ID => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TRAY_CLICK_TIMER_ID);
+            }
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            launch_configure(pt);
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -1232,7 +1270,9 @@ unsafe extern "system" fn tray_proc(
                 balloon(
                     state(),
                     "oneshot update available",
-                    &format!("oneshot {version} is available. Click the tray icon to install it."),
+                    &format!(
+                        "oneshot {version} is available. Click the tray icon, then Update."
+                    ),
                 );
             }
             LRESULT(0)
@@ -1388,6 +1428,7 @@ pub fn run(cfg: Config) -> i32 {
                 in_save_dialog: false,
                 hotkey_ids: Vec::new(),
                 update: None,
+                suppress_tray_lbutton_up: false,
             }));
         }
 
