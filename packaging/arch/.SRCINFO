@@ -1,6 +1,6 @@
 pkgbase = oneshot
 	pkgdesc = Lightweight screenshot daemon (global hotkey -> crop overlay -> clipboard/PNG) with oneshot-config GUI
-	pkgver = 0.5.1
+	pkgver = 0.5.2
 	pkgrel = 1
 	url = https://github.com/accusitive/oneshot
 	arch = x86_64
@@ -15,7 +15,7 @@ pkgbase = oneshot
 	depends = libxkbcommon
 	optdepends = zenity: save-file dialog for Ctrl+S
 	optdepends = kdialog: save-file dialog for Ctrl+S (fallback)
-	source = git+https://github.com/accusitive/oneshot.git#tag=v0.5.1
+	source = git+https://github.com/accusitive/oneshot.git#tag=v0.5.2
 	sha256sums = SKIP
 
 pkgname = oneshot

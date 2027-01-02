@@ -979,6 +979,13 @@ struct GlassApp {
     sample_format: DXGI_FORMAT,
     sample_bgra: bool,
     last_hide_refresh: Option<std::time::Instant>,
+    /// Last successful desktop-frame composite (watchdog input).
+    last_frame_at: Option<std::time::Instant>,
+    /// Last forced duplication restart attempt (watchdog throttle).
+    last_force_refresh: Option<std::time::Instant>,
+    /// Last observed on-screen window rect, to restore position if a
+    /// refresh ever strands the window off-screen.
+    home_rect: Option<RECT>,
 }
 
 // DXGI error codes we branch on.
@@ -987,6 +994,19 @@ const DXGI_ERROR_ACCESS_LOST: HRESULT = HRESULT(0x887A0026u32 as i32);
 const DXGI_ERROR_DEVICE_REMOVED: HRESULT = HRESULT(0x887A0005u32 as i32);
 const DXGI_ERROR_DEVICE_RESET: HRESULT = HRESULT(0x887A0007u32 as i32);
 const DXGI_STATUS_OCCLUDED: HRESULT = HRESULT(0x087A0001u32 as i32);
+
+/// Wiggle the cursor 1px and back: produces a Desktop Duplication
+/// frame even when the desktop itself is static, so a waiting
+/// `AcquireNextFrame` can return the current desktop.
+fn nudge_cursor() {
+    unsafe {
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetCursorPos(p.x + 1, p.y);
+        Sleep(10);
+        let _ = SetCursorPos(p.x, p.y);
+    }
+}
 
 impl GlassApp {
     #[allow(unused_unsafe)]
@@ -1023,6 +1043,11 @@ impl GlassApp {
 
         // The output nearest the anchor (tray) point, so the glass
         // samples the right monitor; first enumerated as fallback.
+        // With no anchor (-1,-1: standalone launch) pick the primary
+        // output (the one containing the desktop origin) instead —
+        // nearest-point logic would pick a neighbouring monitor 1px
+        // closer to (-1,-1) and sample completely off-texture.
+        let no_anchor = anchor.0 < 0 || anchor.1 < 0;
         let mut output: Option<IDXGIOutput> = None;
         {
             let mut first: Option<IDXGIOutput> = None;
@@ -1042,6 +1067,13 @@ impl GlassApp {
                     }
                     let desc = candidate.GetDesc().unwrap_or_default();
                     let r = desc.DesktopCoordinates;
+                    if no_anchor {
+                        if r.left <= 0 && 0 < r.right && r.top <= 0 && 0 < r.bottom {
+                            output = Some(candidate);
+                            break 'outer;
+                        }
+                        continue;
+                    }
                     let dx = if anchor.0 < r.left {
                         (r.left - anchor.0) as i64
                     } else if anchor.0 >= r.right {
@@ -1105,6 +1137,12 @@ impl GlassApp {
                 None
             }
         };
+        let mut home_rect = RECT::default();
+        let home_rect = if GetWindowRect(hwnd, &mut home_rect).is_ok() && home_rect.left > -1000 {
+            Some(home_rect)
+        } else {
+            None
+        };
         Ok(GlassApp {
             hwnd,
             device,
@@ -1157,6 +1195,9 @@ impl GlassApp {
             sample_format: DXGI_FORMAT_UNKNOWN,
             sample_bgra: true,
             last_hide_refresh: None,
+            last_frame_at: None,
+            last_force_refresh: None,
+            home_rect,
         })
     
     }}
@@ -1537,6 +1578,7 @@ impl GlassApp {
                 return false;
             }
         }
+        let mut composited = false;
         if let Some(res) = resource {
             if let Ok(frame_tex) = res.cast::<ID3D11Texture2D>() {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -1546,11 +1588,15 @@ impl GlassApp {
                         self.context.CopyResource(cap, &frame_tex);
                     }
                     self.composite_captured(masked);
+                    composited = true;
                 }
             }
         }
         let _ = dup.ReleaseFrame();
-        true
+        if composited {
+            self.last_frame_at = Some(std::time::Instant::now());
+        }
+        composited
     
     }}
 
@@ -1562,6 +1608,10 @@ impl GlassApp {
         // so nudge the cursor to force one if the first waits time
         // out. With WDA_EXCLUDEFROMCAPTURE the window is invisible
         // to capture anyway, so no hiding/masking tricks are needed.
+        // The first frame after DuplicateOutput can be a stale or
+        // black initial frame; consume and discard it so the seed
+        // composite below uses a settled frame.
+        let _ = self.acquire_and_composite(120, false);
         for _ in 0..12 {
             if self.acquire_and_composite(120, false) {
                 log(&format!(
@@ -1570,13 +1620,7 @@ impl GlassApp {
                 ));
                 return;
             }
-            unsafe {
-                let mut p = POINT::default();
-                let _ = GetCursorPos(&mut p);
-                let _ = SetCursorPos(p.x + 1, p.y);
-                Sleep(10);
-                let _ = SetCursorPos(p.x, p.y);
-            }
+            nudge_cursor();
         }
         log("WARNING: could not seed clean desktop capture");
     
@@ -1612,8 +1656,50 @@ impl GlassApp {
     #[allow(unused_unsafe)]
     fn hide_refresh_capture(&mut self) {
     unsafe {
-        // Move off-screen rather than hide (see the C++ original):
-        // a window outside the output rect cannot be captured.
+        // Self-heal a previously stranded off-screen window first
+        // (a failed move-back below plus height-driven repositioning
+        // in apply_panel_height can otherwise strand it there: the
+        // toggle path below never restores position on success).
+        let mut cur = RECT::default();
+        if GetWindowRect(self.hwnd, &mut cur).is_ok() {
+            if cur.left <= -1000 {
+                if let Some(home) = self.home_rect {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        home.left,
+                        home.top,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    self.pump_messages_for(10);
+                }
+            } else {
+                self.home_rect = Some(cur);
+            }
+        }
+        // Preferred refresh (fallback mode, incl. capturable windows):
+        // briefly exclude this window from capture, take one clean
+        // frame, then restore capturability. The window never leaves
+        // the screen; it's only invisible to capture for the instant.
+        if !self.exclude_from_capture
+            && SetWindowDisplayAffinity(self.hwnd, WINDOW_DISPLAY_AFFINITY(0x11)).is_ok()
+        {
+            let mut got = self.acquire_and_composite(120, false);
+            if !got {
+                nudge_cursor();
+                got = self.acquire_and_composite(120, false);
+            }
+            let _ = SetWindowDisplayAffinity(self.hwnd, WINDOW_DISPLAY_AFFINITY(0));
+            if got {
+                return;
+            }
+            // Exclusion didn't yield a frame; fall through to the
+            // off-screen move below.
+        }
+        // Fallback refresh: move off-screen rather than hide — a
+        // window outside the output rect cannot be captured.
         let mut wr = RECT::default();
         unsafe {
             let _ = GetWindowRect(self.hwnd, &mut wr);
@@ -1633,13 +1719,7 @@ impl GlassApp {
         let _got1 = self.acquire_and_composite(50, false);
         let got2 = self.acquire_and_composite(50, false);
         if !got2 {
-            unsafe {
-                let mut p = POINT::default();
-                let _ = GetCursorPos(&mut p);
-                let _ = SetCursorPos(p.x + 1, p.y);
-                Sleep(5);
-                let _ = SetCursorPos(p.x, p.y);
-            }
+            nudge_cursor();
             self.acquire_and_composite(50, false);
         }
         unsafe {
@@ -2028,17 +2108,42 @@ impl GlassApp {
         }
         if self.exclude_from_capture {
             self.acquire_and_composite(8, false);
+            // Watchdog: duplication only delivers frames on desktop
+            // changes, and can wedge silently (no error, just
+            // timeouts forever) leaving the glass showing the seed
+            // frame. If nothing has composited for a while, restart
+            // duplication and take the fresh full frame it delivers
+            // on the next acquire. Throttled so a persistently
+            // failing restart can't spin every frame.
+            let stale = match self.last_frame_at {
+                None => true,
+                Some(t) => t.elapsed() > std::time::Duration::from_secs(2),
+            };
+            let due = match self.last_force_refresh {
+                None => true,
+                Some(t) => t.elapsed() > std::time::Duration::from_secs(1),
+            };
+            if stale && due {
+                self.last_force_refresh = Some(std::time::Instant::now());
+                let _ = self.recreate_duplication();
+                self.acquire_and_composite(120, false);
+            }
         } else {
             self.acquire_and_composite(0, true);
-            if !self.allow_capture {
-                let due = match self.last_hide_refresh {
-                    None => true,
-                    Some(t) => t.elapsed() > std::time::Duration::from_millis(500),
-                };
-                if due {
-                    self.last_hide_refresh = Some(std::time::Instant::now());
-                    self.hide_refresh_capture();
-                }
+            // The masked region (our own window rect) only refreshes
+            // on a capture that excludes this window; without this
+            // it freezes at the seed frame. Refresh periodically even when the
+            // window is capturable (allow_capture) — less often, so
+            // it rarely interferes with a screenshot taken at that
+            // instant, but never stale forever.
+            let interval = if self.allow_capture { 2000 } else { 500 };
+            let due = match self.last_hide_refresh {
+                None => true,
+                Some(t) => t.elapsed() > std::time::Duration::from_millis(interval),
+            };
+            if due {
+                self.last_hide_refresh = Some(std::time::Instant::now());
+                self.hide_refresh_capture();
             }
         }
         self.begin_backdrop_sample();
@@ -3009,6 +3114,12 @@ impl Backend for WindowsBackend {
         unsafe {
             let mut wr = RECT::default();
             if GetWindowRect(self.hwnd, &mut wr).is_ok() {
+                // Off-screen hide-refresh position: don't reposition
+                // from there (it would strand the window off-screen);
+                // the refresh path restores the home rect.
+                if wr.left <= -1000 {
+                    return;
+                }
                 if wr.bottom - wr.top != desired_h {
                     let new_top = if self.anchored_below {
                         wr.top
