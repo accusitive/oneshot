@@ -166,6 +166,15 @@ impl Default for GlassStyle {
     }
 }
 
+impl GlassStyle {
+    /// Accepted `(min, max)` per field: the file parser clamps to
+    /// these and the editor's sliders must not offer wider values.
+    pub const BLUR_RADIUS_PX_RANGE: (f32, f32) = (0.0, 64.0);
+    pub const REFRACTION_PX_RANGE: (f32, f32) = (0.0, 40.0);
+    pub const DISPERSION_RANGE: (f32, f32) = (0.0, 2.0);
+    pub const TINT_ALPHA_RANGE: (f32, f32) = (0.0, 0.5);
+}
+
 /// What's actually in the config file. `None` fields mean "not set in
 /// the file" (fall back to built-in defaults), as opposed to an
 /// explicit value. `autostart`/`glass`/`extra` are recorded for the
@@ -197,11 +206,96 @@ impl Default for PersistedConfig {
     }
 }
 
-fn get_env(name: &str) -> Option<String> {
+/// Non-empty environment variable, or `None` when unset/empty.
+pub fn env_nonempty(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(v) if !v.is_empty() => Some(v),
         _ => None,
     }
+}
+
+/// NUL-terminated UTF-16 encoding, for Win32 `*W` APIs.
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Default Ctrl+S directory: `~/Pictures/Screenshots`, or `None`
+/// when the home-directory env var (`USERPROFILE` on Windows,
+/// `HOME` elsewhere) is unset/empty. Callers layer their own
+/// fallback (current directory, empty string).
+pub fn default_save_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let home = env_nonempty("USERPROFILE");
+    #[cfg(not(windows))]
+    let home = env_nonempty("HOME");
+    home.map(|h| PathBuf::from(h).join("Pictures").join("Screenshots"))
+}
+
+/// Posted by `oneshot-config` to the daemon's tray window after it
+/// saves the config file, asking it to re-read the file. (`WM_USER`
+/// is `0x0400`; both Windows programs must agree on this value.)
+pub const WM_RELOAD_CONFIG: u32 = 0x0400 + 101;
+
+/// Days-since-epoch -> civil date breakdown (Howard Hinnant's
+/// algorithm), UTC, for an epoch-seconds timestamp.
+pub fn utc_breakdown(epoch_secs: i64) -> (i32, u32, u32, u32, u32, u32) {
+    let days = epoch_secs.div_euclid(86_400);
+    let tod = epoch_secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0,399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0,365]
+    let mp = (5 * doy + 2) / 153; // [0,11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1,31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1,12]
+    let year = if m <= 2 { y + 1 } else { y } as i32;
+    (
+        year,
+        m as u32,
+        d as u32,
+        (tod / 3600) as u32,
+        ((tod % 3600) / 60) as u32,
+        (tod % 60) as u32,
+    )
+}
+
+/// Saved-screenshot filename for a broken-down local time, e.g.
+/// `oneshot-20261224-203033.png` (the daemon's naming scheme; the
+/// editor's recent-screenshots captions parse the same layout).
+pub fn format_screenshot_name(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> String {
+    format!("oneshot-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}.png")
+}
+
+/// Inverse of [`format_screenshot_name`] for captions:
+/// `"oneshot-20261224-203033.png"` -> `"2026-12-24 20:30:33"`.
+/// `None` for any other filename.
+pub fn screenshot_timestamp_from_name(filename: &str) -> Option<String> {
+    let prefix = "oneshot-";
+    if filename.starts_with(prefix)
+        && filename.len() == prefix.len() + 15 + 4
+        && filename.ends_with(".png")
+    {
+        let s = &filename[prefix.len()..prefix.len() + 15];
+        return Some(format!(
+            "{}-{}-{} {}:{}:{}",
+            &s[0..4],
+            &s[4..6],
+            &s[6..8],
+            &s[9..11],
+            &s[11..13],
+            &s[13..15]
+        ));
+    }
+    None
 }
 
 /// Directory holding `config.ini`: `%LOCALAPPDATA%\oneshot` on Windows
@@ -213,17 +307,17 @@ fn get_env(name: &str) -> Option<String> {
 /// file the other doesn't read).
 pub fn config_dir() -> PathBuf {
     #[cfg(windows)]
-    let base = match get_env("LOCALAPPDATA") {
+    let base = match env_nonempty("LOCALAPPDATA") {
         Some(local) => PathBuf::from(local),
-        None => match get_env("USERPROFILE") {
+        None => match env_nonempty("USERPROFILE") {
             Some(profile) => PathBuf::from(profile).join("AppData").join("Local"),
             None => PathBuf::from("."),
         },
     };
     #[cfg(not(windows))]
-    let base = match get_env("XDG_CONFIG_HOME") {
+    let base = match env_nonempty("XDG_CONFIG_HOME") {
         Some(xdg) => PathBuf::from(xdg),
-        None => match get_env("HOME") {
+        None => match env_nonempty("HOME") {
             Some(home) => PathBuf::from(home).join(".config"),
             None => PathBuf::from(".config"),
         },
@@ -231,9 +325,12 @@ pub fn config_dir() -> PathBuf {
     base.join("oneshot")
 }
 
+/// File name of the persisted configuration inside [`config_dir`].
+pub const CONFIG_FILE_NAME: &str = "config.ini";
+
 /// Where the config file lives: `config_dir()/config.ini`.
 pub fn config_file_path() -> PathBuf {
-    config_dir().join("config.ini")
+    config_dir().join(CONFIG_FILE_NAME)
 }
 
 /// Read the persisted config from [`config_file_path`], or defaults
@@ -333,10 +430,26 @@ fn parse_glass_field(
     warnings: &mut Vec<String>,
 ) {
     let (slot, lo, hi): (&mut f32, f32, f32) = match key {
-        "glass.blur_radius_px" => (&mut style.blur_radius_px, 0.0, 64.0),
-        "glass.refraction_px" => (&mut style.refraction_px, 0.0, 40.0),
-        "glass.dispersion" => (&mut style.dispersion, 0.0, 2.0),
-        "glass.tint_alpha" => (&mut style.tint_alpha, 0.0, 0.5),
+        "glass.blur_radius_px" => (
+            &mut style.blur_radius_px,
+            GlassStyle::BLUR_RADIUS_PX_RANGE.0,
+            GlassStyle::BLUR_RADIUS_PX_RANGE.1,
+        ),
+        "glass.refraction_px" => (
+            &mut style.refraction_px,
+            GlassStyle::REFRACTION_PX_RANGE.0,
+            GlassStyle::REFRACTION_PX_RANGE.1,
+        ),
+        "glass.dispersion" => (
+            &mut style.dispersion,
+            GlassStyle::DISPERSION_RANGE.0,
+            GlassStyle::DISPERSION_RANGE.1,
+        ),
+        "glass.tint_alpha" => (
+            &mut style.tint_alpha,
+            GlassStyle::TINT_ALPHA_RANGE.0,
+            GlassStyle::TINT_ALPHA_RANGE.1,
+        ),
         _ => return,
     };
     match parse_clamped_float(value, lo, hi) {

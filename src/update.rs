@@ -45,12 +45,17 @@ static STATUS: Mutex<Option<String>> = Mutex::new(None);
 static CHECKING: AtomicBool = AtomicBool::new(false);
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
+/// Poison-tolerant lock: a panicked holder shouldn't wedge updates.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn take_pending() -> Option<UpdateInfo> {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).take()
+    lock(&PENDING).take()
 }
 
 pub fn take_status() -> Option<String> {
-    STATUS.lock().unwrap_or_else(|e| e.into_inner()).take()
+    lock(&STATUS).take()
 }
 
 pub fn current_version_str() -> &'static str {
@@ -139,34 +144,24 @@ pub fn cli_check() -> i32 {
 // ---------------------------------------------------------------------------
 // Background check / download drivers
 
-fn last_check_path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(std::path::PathBuf::from(base).join("oneshot").join("update-check.txt"))
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn last_check_path() -> std::path::PathBuf {
+    oneshot_common::config_dir().join("update-check.txt")
 }
 
 fn check_due() -> bool {
-    let Some(path) = last_check_path() else { return true };
-    let Ok(text) = std::fs::read_to_string(&path) else { return true };
+    let Ok(text) = std::fs::read_to_string(last_check_path()) else { return true };
     match text.trim().parse::<u64>() {
-        Ok(last) => now_secs().saturating_sub(last) >= CHECK_INTERVAL_SECS,
+        Ok(last) => crate::frame::now_secs().saturating_sub(last) >= CHECK_INTERVAL_SECS,
         Err(_) => true,
     }
 }
 
 fn record_check() {
-    if let Some(path) = last_check_path() {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&path, now_secs().to_string());
+    let path = last_check_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
     }
+    let _ = std::fs::write(&path, crate::frame::now_secs().to_string());
 }
 
 /// Spawn a background check. `hwnd_addr` is the tray window's HWND as
@@ -183,12 +178,12 @@ pub fn spawn_check(hwnd_addr: usize, force: bool) {
             record_check();
             match check() {
                 Ok(Some(info)) => {
-                    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+                    *lock(&PENDING) = Some(info);
                     Some(WM_ONESHOT_UPDATE_AVAILABLE)
                 }
                 Ok(None) => Some(WM_ONESHOT_UPDATE_NONE),
                 Err(e) => {
-                    *STATUS.lock().unwrap_or_else(|x| x.into_inner()) = Some(e);
+                    *lock(&STATUS) = Some(e);
                     Some(WM_ONESHOT_UPDATE_ERROR)
                 }
             }
@@ -211,7 +206,7 @@ pub fn spawn_download(info: UpdateInfo, hwnd_addr: usize) {
         match download_and_install(&info) {
             Ok(()) => post_to_tray(hwnd_addr, WM_CLOSE, 0),
             Err(e) => {
-                *STATUS.lock().unwrap_or_else(|x| x.into_inner()) = Some(e);
+                *lock(&STATUS) = Some(e);
                 post_to_tray(hwnd_addr, WM_ONESHOT_DOWNLOAD_FAILED, 0);
             }
         }
@@ -261,9 +256,8 @@ fn http_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::GetLastError;
     use windows::Win32::Networking::WinHttp::*;
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+    use oneshot_common::wide;
+
     fn err(what: &str) -> String {
         format!("{what} (Win32 error {})", unsafe { GetLastError() }.0)
     }

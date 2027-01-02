@@ -7,6 +7,15 @@ mod windows;
 #[cfg(target_os = "linux")]
 mod linux;
 
+/// Default Ctrl+S directory (`~/Pictures/Screenshots`, falling back
+/// to the current directory when the home env var is unset), shared
+/// by both backends.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn default_save_dir() -> std::path::PathBuf {
+    oneshot_common::default_save_dir()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
+}
+
 #[cfg(windows)]
 pub use windows::{attach_parent_console, local_now, run};
 

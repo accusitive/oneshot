@@ -146,21 +146,19 @@ impl<B: Backend> App<B> {
     }
 
     fn render_frame(&mut self) {
-        let Some(window_size) = self.window.as_ref().map(|w| w.inner_size()) else {
+        if self.window.is_none() {
             return;
-        };
-        let _ = window_size;
-        let outcome = {
+        }
+        {
             let window = self.window.as_ref().unwrap();
-            match self.backend.as_mut().unwrap().begin_frame(window) {
-                FrameOutcome::DeviceLost => {
-                    self.should_exit = true;
-                    return;
-                }
-                other => other,
+            if matches!(
+                self.backend.as_mut().unwrap().begin_frame(window),
+                FrameOutcome::DeviceLost
+            ) {
+                self.should_exit = true;
+                return;
             }
-        };
-        let _ = outcome;
+        }
 
         // Frame preparation (mouse repositioning from ImGui).
         {

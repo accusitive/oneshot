@@ -86,7 +86,7 @@ const DATA_E_FORMATETC: HRESULT = HRESULT(0x80040065u32 as i32);
 use imgui::{DrawCmd, DrawData, FontAtlas, Key, TextureId};
 
 use crate::config_file::{self, Settings};
-use oneshot_common::GlassStyle;
+use oneshot_common::{wide, GlassStyle};
 use crate::recent_screenshots::decode_png_file_to_rgba;
 use crate::ui_config::{GlassRect, PlatformServices, PANEL_MARGIN};
 use crate::{Args, Backend, FrameOutcome};
@@ -108,20 +108,20 @@ fn log(msg: &str) {
     }
 }
 
-/// Show a fatal-init message box (the C++ `Fatal()`), for use when
-/// the window/swapchain cannot be created at all.
+/// Show a fatal-init message box, for use when the
+/// window/swapchain cannot be created at all.
 pub fn fatal_dialog(message: &str) {
     use windows::core::w;
-    let wide: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let msg_wide = wide(message);
     unsafe {
-        let _ = MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("oneshot-config"), MB_ICONERROR);
+        let _ = MessageBoxW(None, PCWSTR(msg_wide.as_ptr()), w!("oneshot-config"), MB_ICONERROR);
     }
 }
 
 pub fn init_process() {
     unsafe {
         // Physical-pixel coordinates everywhere (client rect ==
-        // swapchain size), as the C++ wWinMain did up front.
+        // swapchain size).
         let _ = SetProcessDpiAwarenessContext(
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
@@ -523,7 +523,6 @@ struct Dx11Renderer {
     depth_stencil_state: ID3D11DepthStencilState,
     sampler_state: ID3D11SamplerState,
     textures: HashMap<usize, (ID3D11Texture2D, ID3D11ShaderResourceView)>,
-    font_texture_id: Option<TextureId>,
 }
 
 impl Dx11Renderer {
@@ -641,7 +640,6 @@ impl Dx11Renderer {
             depth_stencil_state,
             sampler_state,
             textures: HashMap::new(),
-            font_texture_id: None,
         })
     }
 
@@ -651,7 +649,6 @@ impl Dx11Renderer {
         drop(tex);
         if let Some(id) = self.create_texture_raw(w, h, &data) {
             fonts.tex_id = id;
-            self.font_texture_id = Some(id);
         }
     }
 
@@ -1724,7 +1721,7 @@ impl GlassApp {
         };
         let refr_height = (self.glass.refraction_px * 1.8).max(8.0);
         let client_uv = self.window_uv_rect(false);
-        let margin = 24.0f32;
+        let margin = PANEL_MARGIN;
 
         for r in rects {
             let mut cb = GlassCbData::default();
@@ -2054,10 +2051,6 @@ impl GlassApp {
 // ---------------------------------------------------------------------------
 // Folder picker (IFileDialog), clipboard, drag-out, reveal.
 
-fn widen(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn browse_for_folder(hwnd: HWND, io: &mut String) -> bool {
     use windows::core::PCWSTR;
     unsafe {
@@ -2075,7 +2068,7 @@ fn browse_for_folder(hwnd: HWND, io: &mut String) -> bool {
         );
         let _ = dlg.SetTitle(&windows::core::HSTRING::from("Choose a folder"));
         if !io.is_empty() {
-            let wide = widen(io);
+            let wide = wide(io);
             if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
                 PCWSTR(wide.as_ptr()),
                 None,
@@ -2211,7 +2204,7 @@ fn copy_png_to_clipboard(path: &Path) -> Result<(), String> {
 }
 
 fn reveal_in_explorer(path: &Path) -> Result<(), String> {
-    let args = widen(&format!("/select,\"{}\"", path.display()));
+    let args = wide(&format!("/select,\"{}\"", path.display()));
     let rc = unsafe {
         ShellExecuteW(
             None,
@@ -2620,13 +2613,9 @@ fn build_drop_files_block(path: &Path) -> Option<HGLOBAL> {
         fnc: i32,
         f_wide: i32,
     }
-    let wide: Vec<u16> = path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide_path = wide(&path.to_string_lossy());
     let header_size = std::mem::size_of::<DropFilesHeader>();
-    let bytes = header_size + (wide.len() + 1) * 2;
+    let bytes = header_size + (wide_path.len() + 1) * 2;
     let block = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes) }.ok()?;
     let lock = unsafe { GlobalLock(block) };
     if lock.is_null() {
@@ -2638,9 +2627,9 @@ fn build_drop_files_block(path: &Path) -> Option<HGLOBAL> {
         (*files).p_files = header_size as u32;
         (*files).f_wide = 1;
         std::ptr::copy_nonoverlapping(
-            wide.as_ptr() as *const u8,
+            wide_path.as_ptr() as *const u8,
             (files as *mut u8).add(header_size),
-            (wide.len() - 1) * 2,
+            (wide_path.len() - 1) * 2,
         );
         let _ = GlobalUnlock(block);
     }
@@ -2776,7 +2765,7 @@ impl WindowsBackend {
         // click) point and just above it — or just below it when the
         // taskbar is at the top — clamped inside that monitor's work
         // area.
-        let (mut anchor_x, mut anchor_y) = (args.anchor_x, args.anchor_y);
+        let (anchor_x, anchor_y) = (args.anchor_x, args.anchor_y);
         let mut anchored_below = false;
         unsafe {
             let mut anchor = POINT {
@@ -2805,8 +2794,6 @@ impl WindowsBackend {
                         x: work.right,
                         y: work.bottom,
                     };
-                    anchor_x = anchor.x;
-                    anchor_y = anchor.y;
                 }
             }
             let mut x = anchor.x - window_w / 2;
@@ -2819,7 +2806,6 @@ impl WindowsBackend {
             let max_y = (work.bottom - window_h - 8).max(work.top + 8);
             x = x.clamp(work.left + 8, max_x);
             y = y.clamp(work.top + 8, max_y);
-            let _ = (anchor_x, anchor_y);
             WindowsBackend {
                 args,
                 hwnd: HWND::default(),
@@ -2900,7 +2886,6 @@ impl Backend for WindowsBackend {
             }
         ));
 
-        let dout = window.outer_size();
         let size = window.inner_size();
         let (anchor_x, anchor_y) = (self.args.anchor_x, self.args.anchor_y);
         let app = GlassApp::init(
@@ -2911,7 +2896,6 @@ impl Backend for WindowsBackend {
             exclude,
             allow_capture,
         )?;
-        let _ = dout;
         let renderer = Dx11Renderer::new(app.device.clone(), app.context.clone())?;
         self.renderer = Some(Rc::new(RefCell::new(renderer)));
         let glass_rc = Rc::new(RefCell::new(app));

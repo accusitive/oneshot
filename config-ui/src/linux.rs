@@ -53,7 +53,9 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::config_file::{self, Settings};
 use oneshot_common::GlassStyle;
-use crate::ui_config::{GlassRect, PlatformServices, PANEL_HEIGHT_COLLAPSED, PANEL_MARGIN, PANEL_WIDTH};
+use crate::ui_config::{
+    key_offset, GlassRect, PlatformServices, PANEL_HEIGHT_COLLAPSED, PANEL_MARGIN, PANEL_WIDTH,
+};
 use crate::{Args, Backend, FrameOutcome};
 
 // ---------------------------------------------------------------------------
@@ -234,7 +236,6 @@ struct GlRenderer {
     vbo_capacity: usize, // bytes
     ebo_capacity: usize, // bytes
     textures: HashMap<usize, glow::Texture>,
-    font_texture_id: Option<TextureId>,
 }
 
 unsafe fn compile_shader(gl: &glow::Context, ty: u32, src: &str) -> Result<glow::Shader, String> {
@@ -305,7 +306,6 @@ impl GlRenderer {
                 vbo_capacity: 0,
                 ebo_capacity: 0,
                 textures: HashMap::new(),
-                font_texture_id: None,
             })
         }
     }
@@ -316,7 +316,6 @@ impl GlRenderer {
         drop(tex);
         if let Some(id) = self.create_texture_raw(w, h, &data) {
             fonts.tex_id = id;
-            self.font_texture_id = Some(id);
         }
     }
 
@@ -354,16 +353,6 @@ impl GlRenderer {
         if let Some(tex) = self.textures.remove(&id.id()) {
             unsafe { self.gl.delete_texture(tex) };
         }
-    }
-
-    fn texture_for(&self, id: TextureId) -> Option<glow::Texture> {
-        self.textures.get(&id.id()).copied().or_else(|| {
-            if Some(id) == self.font_texture_id {
-                self.textures.get(&id.id()).copied()
-            } else {
-                None
-            }
-        })
     }
 
     fn render(&mut self, draw_data: &DrawData) {
@@ -438,7 +427,6 @@ impl GlRenderer {
 
             let scale = draw_data.framebuffer_scale;
             let mut global_idx = 0usize;
-            let mut global_vtx = 0usize;
             for list in draw_data.draw_lists() {
                 for cmd in list.commands() {
                     if let DrawCmd::Elements { count, cmd_params } = cmd {
@@ -448,7 +436,7 @@ impl GlRenderer {
                         let w = (((clip[2] - clip[0]) * scale[0]) as i32).max(0);
                         let h = (((clip[3] - clip[1]) * scale[1]) as i32).max(0);
                         gl.scissor(x, y, w, h);
-                        let tex = self.texture_for(cmd_params.texture_id);
+                        let tex = self.textures.get(&cmd_params.texture_id.id()).copied();
                         gl.bind_texture(glow::TEXTURE_2D, tex);
                         gl.uniform_1_i32(Some(&self.tex_uniform), 0);
                         let offset = ((global_idx + cmd_params.idx_offset)
@@ -462,9 +450,7 @@ impl GlRenderer {
                     }
                 }
                 global_idx += list.idx_buffer().len();
-                global_vtx += list.vtx_buffer().len();
             }
-            let _ = global_vtx;
 
             gl.disable(glow::SCISSOR_TEST);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -505,10 +491,6 @@ const XK_ALT_L: Keysym = 0xFFE9;
 const XK_ALT_R: Keysym = 0xFFEA;
 const XK_SUPER_L: Keysym = 0xFFEB;
 const XK_SUPER_R: Keysym = 0xFFEC;
-
-fn key_offset(base: Key, offset: u32) -> Key {
-    unsafe { std::mem::transmute::<u32, Key>(base as u32 + offset) }
-}
 
 struct KeyPoller {
     conn: Option<RustConnection>,
@@ -926,7 +908,3 @@ impl Backend for LinuxBackend {
         }
     }
 }
-
-// Keep NonZeroU32 referenced for the texture-name conversion above.
-#[allow(dead_code)]
-fn _unused(_: NonZeroU32) {}

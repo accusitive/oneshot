@@ -34,7 +34,6 @@
 //! covered). Wayland is out of scope: there is no global-grab /
 //! root-capture equivalent.
 
-use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::PathBuf;
 
@@ -44,6 +43,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use oneshot::config::{Config, Hotkey, Key};
+use super::default_save_dir;
 use crate::frame::Frame;
 
 const CURRENT_TIME: Timestamp = 0;
@@ -69,24 +69,10 @@ pub fn local_now() -> (i32, u32, u32, u32, u32, u32) {
     crate::frame::utc_now()
 }
 
-fn default_save_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join("Pictures").join("Screenshots");
-        }
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-}
-
 fn trim() {
     unsafe {
         libc::malloc_trim(0);
     }
-}
-
-/// EINTR retry predicate for the read/waitpid loops in the save dialog.
-fn interrupted() -> bool {
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
 }
 
 fn gen_id(conn: &RustConnection) -> u32 {
@@ -325,6 +311,14 @@ fn union_rect(a: Option<SelRect>, b: Option<SelRect>, width: i32, height: i32) -
 /// the current selection, full brightness inside, plus the border. Every
 /// pixel is written exactly once with its final colour, so resizing the
 /// selection never flashes an intermediate dimmed/bright state.
+/// Dim one BGRA pixel to 3/4 brightness (alpha forced opaque).
+fn dim_pixel(dst: &mut [u8], src: &[u8]) {
+    dst[0] = ((src[0] as u16 * 3) >> 2) as u8;
+    dst[1] = ((src[1] as u16 * 3) >> 2) as u8;
+    dst[2] = ((src[2] as u16 * 3) >> 2) as u8;
+    dst[3] = 255;
+}
+
 fn paint_region(d: &Daemon, ov: &mut Overlay, region: SelRect) {
     let width = d.width as i32;
     let height = d.height as i32;
@@ -390,10 +384,7 @@ fn paint_region(d: &Daemon, ov: &mut Overlay, region: SelRect) {
                         1 => dst.copy_from_slice(src),
                         0 => {
                             for (dpx, spx) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                                dpx[0] = ((spx[0] as u16 * 3) >> 2) as u8;
-                                dpx[1] = ((spx[1] as u16 * 3) >> 2) as u8;
-                                dpx[2] = ((spx[2] as u16 * 3) >> 2) as u8;
-                                dpx[3] = 255;
+                                dim_pixel(dpx, spx);
                             }
                         }
                         _ => {
@@ -411,10 +402,7 @@ fn paint_region(d: &Daemon, ov: &mut Overlay, region: SelRect) {
                                         dpx.copy_from_slice(spx);
                                     }
                                 } else {
-                                    dpx[0] = ((spx[0] as u16 * 3) >> 2) as u8;
-                                    dpx[1] = ((spx[1] as u16 * 3) >> 2) as u8;
-                                    dpx[2] = ((spx[2] as u16 * 3) >> 2) as u8;
-                                    dpx[3] = 255;
+                                    dim_pixel(dpx, spx);
                                 }
                             }
                         }
@@ -443,7 +431,7 @@ fn paint_overlay(d: &Daemon, ov: &mut Overlay) {
     paint_region(d, ov, (0, 0, d.width as i32, d.height as i32));
 }
 
-fn extract_crop(d: &Daemon, ov: &Overlay, rect: SelRect) -> Option<Frame> {
+fn extract_crop(ov: &Overlay, rect: SelRect) -> Option<Frame> {
     let (l, t, r, b) = rect;
     let (w, h) = ((r - l) as u32, (b - t) as u32);
     if w == 0 || h == 0 {
@@ -461,7 +449,6 @@ fn extract_crop(d: &Daemon, ov: &Overlay, rect: SelRect) -> Option<Frame> {
     for px in out.chunks_exact_mut(4) {
         px[3] = 255;
     }
-    let _ = d;
     Some(Frame {
         width: w,
         height: h,
@@ -693,20 +680,18 @@ fn start_overlay(d: &Daemon, overlay: &mut Option<Overlay>) {
     flush(&d.conn);
 }
 
+/// The current selection (or full screen) cropped from the capture,
+/// or `None` when there is no usable selection.
+fn current_crop(d: &Daemon, overlay: &Option<Overlay>) -> Option<Frame> {
+    let ov = overlay.as_ref()?;
+    let rect = ov.current_rect(d.width as i32, d.height as i32)?;
+    extract_crop(ov, rect)
+}
+
 fn confirm_copy(d: &mut Daemon, overlay: &mut Option<Overlay>) {
-    let crop = {
-        let ov = match overlay.as_ref() {
-            Some(o) => o,
-            None => return,
-        };
-        let rect = match ov.current_rect(d.width as i32, d.height as i32) {
-            Some(r) => r,
-            None => return,
-        };
-        match extract_crop(d, ov, rect) {
-            Some(f) => f,
-            None => return,
-        }
+    let crop = match current_crop(d, overlay) {
+        Some(f) => f,
+        None => return,
     };
     close_overlay(d, overlay);
     d.incr = None;
@@ -734,81 +719,32 @@ enum SavePrompt {
 /// tool the desktop provides. Blocks until the dialog closes; X
 /// events simply queue in the socket meanwhile.
 fn run_file_dialog(argv: Vec<String>) -> SavePrompt {
-    let program = argv.first().cloned().unwrap_or_default();
-    let Ok(argv_c): Result<Vec<CString>, _> =
-        argv.iter().map(|a| CString::new(a.as_str())).collect()
-    else {
+    let Some((program, args)) = argv.split_first() else {
         return SavePrompt::Unavailable;
     };
-    let mut argv_ptrs: Vec<*const std::ffi::c_char> = argv_c.iter().map(|a| a.as_ptr()).collect();
-    argv_ptrs.push(std::ptr::null());
-
-    unsafe {
-        let mut fds = [0 as libc::c_int; 2];
-        if libc::pipe(fds.as_mut_ptr()) != 0 {
-            return SavePrompt::Unavailable;
-        }
-        match libc::fork() {
-            -1 => {
-                libc::close(fds[0]);
-                libc::close(fds[1]);
+    match std::process::Command::new(program).args(args).output() {
+        Ok(output) => match output.status.code() {
+            Some(0) => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let chosen = text.trim();
+                match chosen.lines().next() {
+                    Some(line) if !line.is_empty() => SavePrompt::Path(PathBuf::from(line)),
+                    _ => SavePrompt::Cancelled,
+                }
+            }
+            Some(1) => SavePrompt::Cancelled,
+            // 127 either came from the program itself or, on the old
+            // fork/exec path, meant "not installed"; a spawn failure
+            // below is the not-installed case now.
+            Some(127) => SavePrompt::Unavailable,
+            Some(other) => {
+                eprintln!("oneshot: {program} exited with status {other}");
                 SavePrompt::Unavailable
             }
-            0 => {
-                // Child: stdout -> pipe, then replace the image. Only
-                // async-signal-safe calls between fork and exec.
-                libc::close(fds[0]);
-                libc::dup2(fds[1], 1);
-                libc::close(fds[1]);
-                libc::execvp(argv_ptrs[0], argv_ptrs.as_ptr());
-                libc::_exit(127); // exec failed: program not installed
-            }
-            pid => {
-                libc::close(fds[1]);
-                let mut out: Vec<u8> = Vec::new();
-                let mut buf = [0u8; 512];
-                loop {
-                    let n = libc::read(fds[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len());
-                    if n > 0 {
-                        out.extend_from_slice(&buf[..n as usize]);
-                    } else if n < 0 && interrupted() {
-                        continue; // EINTR: retry
-                    } else {
-                        break; // EOF (or a real error: keep what we have)
-                    }
-                }
-                libc::close(fds[0]);
-                let mut status = 0 as libc::c_int;
-                while libc::waitpid(pid, &mut status, 0) < 0 && interrupted() {
-                    // EINTR: a signal landed while waiting; keep waiting.
-                    // Any other error falls through with status still 0,
-                    // which reads as a successful exit with no output and
-                    // is treated as a cancellation below.
-                }
-                if status & 0x7f != 0 {
-                    SavePrompt::Cancelled // killed by a signal
-                } else {
-                    match (status >> 8) & 0xff {
-                        0 => {
-                            let text = String::from_utf8_lossy(&out);
-                            let chosen = text.trim();
-                            match chosen.lines().next() {
-                                Some(line) if !line.is_empty() => {
-                                    SavePrompt::Path(PathBuf::from(line))
-                                }
-                                _ => SavePrompt::Cancelled,
-                            }
-                        }
-                        127 => SavePrompt::Unavailable,
-                        1 => SavePrompt::Cancelled,
-                        other => {
-                            eprintln!("oneshot: {program} exited with status {other}");
-                            SavePrompt::Unavailable
-                        }
-                    }
-                }
-            }
-        }
+            // Killed by a signal.
+            None => SavePrompt::Cancelled,
+        },
+        Err(_) => SavePrompt::Unavailable,
     }
 }
 
@@ -856,19 +792,9 @@ fn prompt_for_save_path(suggested: &std::path::Path) -> Option<PathBuf> {
 }
 
 fn confirm_save(d: &mut Daemon, overlay: &mut Option<Overlay>) {
-    let crop = {
-        let ov = match overlay.as_ref() {
-            Some(o) => o,
-            None => return,
-        };
-        let rect = match ov.current_rect(d.width as i32, d.height as i32) {
-            Some(r) => r,
-            None => return,
-        };
-        match extract_crop(d, ov, rect) {
-            Some(f) => f,
-            None => return,
-        }
+    let crop = match current_crop(d, overlay) {
+        Some(f) => f,
+        None => return,
     };
     // Close the overlay (releasing the pointer/keyboard grabs) before
     // the dialog opens, or the dialog could never take focus.
@@ -1291,13 +1217,13 @@ pub fn run(cfg: Config) -> i32 {
     let mut overlay: Option<Overlay> = None;
     let x_fd = d.conn.stream().as_fd().as_raw_fd();
     loop {
+        if RELOAD_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            reload_config(&mut d);
+            continue;
+        }
         let event = match d.conn.poll_for_event() {
             Ok(Some(ev)) => ev,
             Ok(None) => {
-                if RELOAD_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    reload_config(&mut d);
-                    continue;
-                }
                 let mut pfd = libc::pollfd {
                     fd: x_fd,
                     events: libc::POLLIN,
@@ -1310,13 +1236,7 @@ pub fn run(cfg: Config) -> i32 {
                 }
                 continue;
             }
-            Err(_) => {
-                if RELOAD_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    reload_config(&mut d);
-                    continue;
-                }
-                break;
-            }
+            Err(_) => break,
         };
         match event {
             Event::SelectionRequest(ev) => handle_selection_request(&mut d, &ev),

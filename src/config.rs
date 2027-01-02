@@ -46,7 +46,7 @@ Usage: oneshot [options]
 Options:
   --key <spec>       Global hotkey, e.g. ctrl+alt+shift+s, super+shift+s,
                      printscreen, f9. Modifiers: ctrl, alt, shift, super.
-                     Keys: a-z, 0-9, f1-f12, printscreen, insert, delete,
+                     Keys: a-z, 0-9, f1-f24, printscreen, insert, delete,
                      home, end.
                      Default: printscreen and ctrl+alt+shift+s
   --save-dir <dir>   Initial directory in the Ctrl+S save dialog
@@ -75,6 +75,18 @@ pub enum ParseResult {
     Error(String),
 }
 
+/// Apply one `--key` spec (either form) to `cfg`.
+fn apply_key(cfg: &mut Config, spec: &str) -> Result<(), String> {
+    match parse_hotkey(spec) {
+        Ok(hk) => {
+            cfg.hotkeys = vec![hk];
+            cfg.key_specified = true;
+            Ok(())
+        }
+        Err(e) => Err(format!("--key {spec:?}: {e}\n\n{USAGE}")),
+    }
+}
+
 pub fn parse_args<I: Iterator<Item = String>>(args: I) -> ParseResult {
     let mut cfg = Config::defaults();
     let mut no_check_update = false;
@@ -84,13 +96,11 @@ pub fn parse_args<I: Iterator<Item = String>>(args: I) -> ParseResult {
             "-h" | "--help" => return ParseResult::Help,
             "-V" | "--version" => return ParseResult::Version,
             "--key" => match it.next() {
-                Some(spec) => match parse_hotkey(&spec) {
-                    Ok(hk) => {
-                        cfg.hotkeys = vec![hk];
-                        cfg.key_specified = true;
+                Some(spec) => {
+                    if let Err(e) = apply_key(&mut cfg, &spec) {
+                        return ParseResult::Error(e);
                     }
-                    Err(e) => return ParseResult::Error(format!("--key {spec:?}: {e}\n\n{USAGE}")),
-                },
+                }
                 None => return ParseResult::Error("--key requires a value\n\n".to_string() + USAGE),
             },
             "--save-dir" => match it.next() {
@@ -103,14 +113,8 @@ pub fn parse_args<I: Iterator<Item = String>>(args: I) -> ParseResult {
             other => {
                 // Support --key=spec / --save-dir=dir forms too.
                 if let Some(spec) = other.strip_prefix("--key=") {
-                    match parse_hotkey(spec) {
-                        Ok(hk) => {
-                            cfg.hotkeys = vec![hk];
-                            cfg.key_specified = true;
-                        }
-                        Err(e) => {
-                            return ParseResult::Error(format!("--key {spec:?}: {e}\n\n{USAGE}"))
-                        }
+                    if let Err(e) = apply_key(&mut cfg, spec) {
+                        return ParseResult::Error(e);
                     }
                 } else if let Some(dir) = other.strip_prefix("--save-dir=") {
                     cfg.save_dir = Some(PathBuf::from(dir));

@@ -20,26 +20,6 @@ pub struct Frame {
 }
 
 impl Frame {
-    // Retained as the canonical row-copy crop; platform capture paths crop
-    // directly from their native surfaces where that is cheaper.
-    #[allow(dead_code)]
-    pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Frame {
-        debug_assert!(x + w <= self.width && y + h <= self.height);
-        let stride = self.width as usize * 4;
-        let row_bytes = w as usize * 4;
-        let mut out = vec![0u8; row_bytes * h as usize];
-        for row in 0..h as usize {
-            let src = (y as usize + row) * stride + x as usize * 4;
-            let dst = row * row_bytes;
-            out[dst..dst + row_bytes].copy_from_slice(&self.pixels[src..src + row_bytes]);
-        }
-        // Normalise alpha: capture surfaces often leave the 4th byte 0.
-        for px in out.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-        Frame { width: w, height: h, pixels: out }
-    }
-
     /// Build a top-down frame from bottom-up BGRA rows (Windows DIB order).
     #[allow(dead_code)] // Windows path only; Linux rows are already top-down
     pub fn from_bottom_up(mut pixels: Vec<u8>, width: u32, height: u32) -> Frame {
@@ -69,7 +49,7 @@ impl Frame {
 /// in the Ctrl+S save-file dialog.
 pub fn timestamped_name() -> String {
     let (y, mo, d, h, mi, s) = crate::platform::local_now();
-    format!("oneshot-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.png")
+    oneshot_common::format_screenshot_name(y, mo, d, h, mi, s)
 }
 
 /// `oneshot-20260815-143022.png` inside `dir`.
@@ -92,58 +72,22 @@ pub fn with_png_extension(path: PathBuf) -> PathBuf {
     }
 }
 
-/// Days-since-epoch -> civil date (Howard Hinnant's algorithm), UTC.
-pub fn utc_now() -> (i32, u32, u32, u32, u32, u32) {
-    let secs = SystemTime::now()
+/// Seconds since the Unix epoch (0 before the epoch / on clock error).
+pub fn now_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0) as i64;
-    let days = secs.div_euclid(86_400);
-    let tod = secs.rem_euclid(86_400);
-    // civil_from_days
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0,399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0,365]
-    let mp = (5 * doy + 2) / 153; // [0,11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1,31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1,12]
-    let year = if m <= 2 { y + 1 } else { y } as i32;
-    (
-        year,
-        m as u32,
-        d as u32,
-        (tod / 3600) as u32,
-        ((tod % 3600) / 60) as u32,
-        (tod % 60) as u32,
-    )
+        .unwrap_or(0)
+}
+
+/// Current UTC time, broken down.
+pub fn utc_now() -> (i32, u32, u32, u32, u32, u32) {
+    oneshot_common::utc_breakdown(now_secs() as i64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn crop_copies_right_pixels() {
-        // 2x2: red green / blue white, in BGRA.
-        let mut px = vec![0u8; 16];
-        let set = |px: &mut [u8], i: usize, b: u8, g: u8, r: u8| {
-            px[i * 4] = b;
-            px[i * 4 + 1] = g;
-            px[i * 4 + 2] = r;
-            px[i * 4 + 3] = 0;
-        };
-        set(&mut px, 0, 0, 0, 255);
-        set(&mut px, 1, 0, 255, 0);
-        set(&mut px, 2, 255, 0, 0);
-        set(&mut px, 3, 255, 255, 255);
-        let f = Frame { width: 2, height: 2, pixels: px };
-        let c = f.crop(1, 0, 1, 2);
-        assert_eq!(&c.pixels[0..4], &[0, 255, 0, 255]); // green, alpha forced
-        assert_eq!(&c.pixels[4..8], &[255, 255, 255, 255]);
-    }
 
     #[test]
     fn bottom_up_is_flipped() {
@@ -174,8 +118,6 @@ mod tests {
 
     #[test]
     fn utc_epoch() {
-        let (y, mo, d, h, mi, s) = (0i64, 0, 0, 0, 0, 0);
-        let _ = (y, mo, d, h, mi, s);
         let (y, mo, d, ..) = utc_now();
         assert!((2024..=2100).contains(&y), "sane year {y}");
         assert!((1..=12).contains(&mo));

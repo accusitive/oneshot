@@ -15,9 +15,15 @@
 //! dropped exactly as the daemon drops them, rather than being
 //! shown in the editor for repair.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(windows, target_os = "linux"))]
+use std::path::PathBuf;
 
-use oneshot_common::{default_hotkeys, parse_config_text, GlassStyle};
+use oneshot_common::{default_hotkeys, parse_config_text, GlassStyle, CONFIG_FILE_NAME};
+#[cfg(windows)]
+use oneshot_common::wide;
+#[cfg(target_os = "linux")]
+use oneshot_common::env_nonempty;
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -44,12 +50,12 @@ impl Default for Settings {
     }
 }
 
-fn trim(s: &str) -> &str {
+pub(crate) fn trim(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_ascii_whitespace())
 }
 
 fn format_float(v: f32) -> String {
-    // Mirrors the C++ "%.3f, then strip trailing zeros and dot".
+    // "%.3f", then strip trailing zeros and dot.
     let mut s = format!("{v:.3}");
     if s.contains('.') {
         while s.ends_with('0') {
@@ -66,28 +72,12 @@ fn format_float(v: f32) -> String {
     }
 }
 
-fn get_env(name: &str) -> Option<String> {
-    match std::env::var(name) {
-        Ok(v) if !v.is_empty() => Some(v),
-        _ => None,
-    }
-}
-
 /// Default Ctrl+S directory: `~/Pictures/Screenshots` (empty when the
 /// home directory env var is unset).
 pub fn default_save_dir() -> String {
-    #[cfg(windows)]
-    let home = get_env("USERPROFILE");
-    #[cfg(not(windows))]
-    let home = get_env("HOME");
-    match home {
-        Some(h) => PathBuf::from(h)
-            .join("Pictures")
-            .join("Screenshots")
-            .to_string_lossy()
-            .into_owned(),
-        None => String::new(),
-    }
+    oneshot_common::default_save_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Load settings with file values layered over built-in defaults
@@ -109,14 +99,14 @@ pub fn load_settings(dir: &Path) -> Settings {
         extra: Vec::new(),
     };
 
-    let text = match std::fs::read(dir.join("config.ini")) {
+    let text = match std::fs::read(dir.join(CONFIG_FILE_NAME)) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => return s,
     };
 
     let (persisted, warnings) = parse_config_text(&text);
     for w in warnings {
-        eprintln!("oneshot-config: {w} (in {})", dir.join("config.ini").display());
+        eprintln!("oneshot-config: {w} (in {})", dir.join(CONFIG_FILE_NAME).display());
     }
     if let Some(hotkeys) = persisted.hotkeys {
         s.hotkeys = hotkeys.iter().map(|hk| hk.to_spec_string()).collect();
@@ -180,8 +170,8 @@ pub fn save_settings(dir: &Path, s: &Settings) -> bool {
         out.push_str(&format!("{key} = {value}\n"));
     }
 
-    let tmp_path = dir.join("config.ini.tmp");
-    let final_path = dir.join("config.ini");
+    let tmp_path = dir.join(format!("{CONFIG_FILE_NAME}.tmp"));
+    let final_path = dir.join(CONFIG_FILE_NAME);
     if std::fs::write(&tmp_path, &out).is_err() {
         return false;
     }
@@ -194,7 +184,7 @@ pub fn apply_and_persist(settings: &Settings, dir: &Path) -> Result<(), String> 
     if !save_settings(dir, settings) {
         return Err(format!(
             "Couldn't write {}.",
-            dir.join("config.ini").display()
+            dir.join(CONFIG_FILE_NAME).display()
         ));
     }
     apply_autostart(settings.autostart)?;
@@ -206,17 +196,17 @@ pub fn apply_and_persist(settings: &Settings, dir: &Path) -> Result<(), String> 
 // Autostart + daemon reload (platform-specific)
 
 #[cfg(windows)]
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const RUN_VALUE: &str = "oneshot";
 
 #[cfg(windows)]
 pub fn read_autostart() -> bool {
     use windows::Win32::System::Registry::*;
     use windows::core::PCWSTR;
 
-    let run_subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let run_value = wide("oneshot");
+    let run_subkey = wide(RUN_SUBKEY);
+    let run_value = wide(RUN_VALUE);
 
     unsafe {
         let mut key = HKEY::default();
@@ -265,8 +255,8 @@ pub fn apply_autostart(on: bool) -> Result<(), String> {
     use windows::Win32::System::Registry::*;
     use windows::core::PCWSTR;
 
-    let run_subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let run_value = wide("oneshot");
+    let run_subkey = wide(RUN_SUBKEY);
+    let run_value = wide(RUN_VALUE);
 
     unsafe {
         let mut key = HKEY::default();
@@ -317,23 +307,29 @@ pub fn post_reload_to_daemon() {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::w;
-    // Must match WM_RELOAD_CONFIG in the daemon's windows backend.
-    const WM_RELOAD_CONFIG: u32 = WM_USER + 101;
     unsafe {
         if let Ok(tray) = FindWindowW(w!("OneShot.Tray"), None) {
-            let _ = PostMessageW(Some(tray), WM_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                Some(tray),
+                oneshot_common::WM_RELOAD_CONFIG,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 }
 
 #[cfg(target_os = "linux")]
+const SERVICE_NAME: &str = "oneshot.service";
+
+#[cfg(target_os = "linux")]
 fn systemd_user_dir() -> PathBuf {
     // ~/.config/systemd/user (honoring XDG_CONFIG_HOME), where
     // `systemctl --user enable` puts its wants/ symlinks.
-    if let Some(xdg) = get_env("XDG_CONFIG_HOME") {
+    if let Some(xdg) = env_nonempty("XDG_CONFIG_HOME") {
         return PathBuf::from(xdg).join("systemd").join("user");
     }
-    if let Some(home) = get_env("HOME") {
+    if let Some(home) = env_nonempty("HOME") {
         return PathBuf::from(home)
             .join(".config")
             .join("systemd")
@@ -346,7 +342,7 @@ fn systemd_user_dir() -> PathBuf {
 fn run_systemctl_user(verb: &str) -> bool {
     use std::process::{Command, Stdio};
     Command::new("systemctl")
-        .args(["--user", verb, "oneshot.service"])
+        .args(["--user", verb, SERVICE_NAME])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -358,7 +354,7 @@ fn run_systemctl_user(verb: &str) -> bool {
 pub fn read_autostart() -> bool {
     let link = systemd_user_dir()
         .join("default.target.wants")
-        .join("oneshot.service");
+        .join(SERVICE_NAME);
     // Symlink (even a dangling one) or plain file both count.
     link.symlink_metadata().is_ok()
 }

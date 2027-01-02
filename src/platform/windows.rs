@@ -62,7 +62,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, HCURSOR, HICON, HWND_MESSAGE, HWND_TOPMOST,
@@ -75,7 +75,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use oneshot::config::{Config, Hotkey, Key};
+use oneshot_common::{wide, WM_RELOAD_CONFIG};
 use crate::frame::Frame;
+use super::default_save_dir;
 
 const WM_USER: u32 = 0x0400;
 const WM_TRAY_MSG: u32 = WM_USER + 100;
@@ -84,10 +86,8 @@ const ID_QUIT: usize = 1002;
 const ID_INSTALL_UPDATE: usize = 1003;
 const ID_CHECK_UPDATE: usize = 1004;
 const ID_CONFIGURE: usize = 1005;
-/// Posted by oneshot-config.exe after it saves the config file, asking
-/// the tray window to re-read it (hotkeys re-register live). The value
-/// must match config-ui/src/config_file.hpp.
-const WM_RELOAD_CONFIG: u32 = WM_USER + 101;
+// WM_RELOAD_CONFIG (posted by oneshot-config after a save) lives in
+// oneshot_common so both programs agree on the value.
 const TRAY_ID: u32 = 1;
 
 struct Capture {
@@ -139,10 +139,6 @@ fn state() -> &'static mut WinState {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn debug_log(msg: &str) {
     let w = wide(msg);
     unsafe {
@@ -169,38 +165,26 @@ pub fn attach_parent_console() {
         if AllocConsole().is_err() {
             return;
         }
-        let conout = w!("CONOUT$");
-        if let Ok(out) = CreateFileW(
-            conout,
-            GENERIC_WRITE.0,
-            FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            None,
-        ) {
-            let _ = SetStdHandle(STD_OUTPUT_HANDLE, out);
-            if let Ok(err) = CreateFileW(
-                conout,
-                GENERIC_WRITE.0,
-                FILE_SHARE_WRITE,
+        let open_console =
+            |name: PCWSTR, access: u32, share: windows::Win32::Storage::FileSystem::FILE_SHARE_MODE| {
+            CreateFileW(
+                name,
+                access,
+                share,
                 None,
                 OPEN_EXISTING,
                 FILE_FLAGS_AND_ATTRIBUTES(0),
                 None,
-            ) {
+            )
+        };
+        let conout = w!("CONOUT$");
+        if let Ok(out) = open_console(conout, GENERIC_WRITE.0, FILE_SHARE_WRITE) {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, out);
+            if let Ok(err) = open_console(conout, GENERIC_WRITE.0, FILE_SHARE_WRITE) {
                 let _ = SetStdHandle(STD_ERROR_HANDLE, err);
             }
         }
-        if let Ok(inp) = CreateFileW(
-            w!("CONIN$"),
-            GENERIC_READ.0,
-            FILE_SHARE_READ,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            None,
-        ) {
+        if let Ok(inp) = open_console(w!("CONIN$"), GENERIC_READ.0, FILE_SHARE_READ) {
             let _ = SetStdHandle(STD_INPUT_HANDLE, inp);
         }
     }
@@ -219,15 +203,6 @@ pub fn local_now() -> (i32, u32, u32, u32, u32, u32) {
         st.wMinute as u32,
         st.wSecond as u32,
     )
-}
-
-fn default_save_dir() -> PathBuf {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        if !profile.is_empty() {
-            return PathBuf::from(profile).join("Pictures").join("Screenshots");
-        }
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn vk_for(hk: &Hotkey) -> u32 {
@@ -434,9 +409,7 @@ fn trigger_capture() {
         let ok = BitBlt(mem_dc, 0, 0, vw, vh, Some(screen_dc2), vx, vy, SRCCOPY).is_ok();
         ReleaseDC(None, screen_dc2);
         if !ok {
-            SelectObject(mem_dc, prev);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(mem_dc);
+            destroy_cropped(mem_dc, bmp, prev);
             debug_log("oneshot: screen capture failed (secure desktop?)");
             return;
         }
@@ -457,9 +430,7 @@ fn trigger_capture() {
         )
         .unwrap_or_default();
         if overlay.is_invalid() {
-            SelectObject(mem_dc, prev);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(mem_dc);
+            destroy_cropped(mem_dc, bmp, prev);
             debug_log("oneshot: failed to create overlay window");
             return;
         }
@@ -599,9 +570,7 @@ unsafe fn cropped_bitmap(
     }
     let prev = SelectObject(mem_dc, bmp.into());
     if BitBlt(mem_dc, 0, 0, w, h, Some(cap.dc), l, t, SRCCOPY).is_err() {
-        SelectObject(mem_dc, prev);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem_dc);
+        destroy_cropped(mem_dc, bmp, prev);
         return None;
     }
     Some((mem_dc, bmp, prev))
@@ -1076,13 +1045,16 @@ fn start_update_install() {
 }
 
 /// Register every hotkey in `hotkeys` on `hwnd`; returns the ids that
-/// registered (possibly fewer, possibly empty).
-fn register_hotkey_set(hwnd: HWND, hotkeys: &[Hotkey]) -> Vec<i32> {
+/// registered (possibly fewer, possibly empty), logging each failure
+/// when `log_failures` is set (startup path).
+fn register_hotkey_set(hwnd: HWND, hotkeys: &[Hotkey], log_failures: bool) -> Vec<i32> {
     let mut ids = Vec::new();
     for (i, hk) in hotkeys.iter().enumerate() {
         let id = (i + 1) as i32;
         if unsafe { RegisterHotKey(Some(hwnd), id, modifiers_for(hk), vk_for(hk)) }.is_ok() {
             ids.push(id);
+        } else if log_failures {
+            debug_log(&format!("oneshot: could not register hotkey #{id} (already in use?)"));
         }
     }
     ids
@@ -1090,16 +1062,8 @@ fn register_hotkey_set(hwnd: HWND, hotkeys: &[Hotkey]) -> Vec<i32> {
 
 /// Launch the separate oneshot-config.exe (liquid-glass settings UI)
 /// sitting next to this executable, anchored at the tray-menu click
-/// point so it flies out beside the tray icon. A second Configure…
-/// click just foregrounds the window that is already open.
+/// point so it flies out beside the tray icon.
 fn launch_configure(anchor: POINT) {
-    unsafe {
-        let existing = FindWindowW(w!("OneShot.Config"), PCWSTR::null()).unwrap_or_default();
-        if !existing.is_invalid() {
-            let _ = SetForegroundWindow(existing);
-            return;
-        }
-    }
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("oneshot-config.exe")))
@@ -1150,9 +1114,9 @@ fn reload_config(hwnd: HWND) {
             let _ = UnregisterHotKey(Some(hwnd), *id);
         }
     }
-    let registered = register_hotkey_set(hwnd, &hotkeys);
+    let registered = register_hotkey_set(hwnd, &hotkeys, false);
     if registered.is_empty() {
-        let restored = register_hotkey_set(hwnd, &st.cfg.hotkeys.clone());
+        let restored = register_hotkey_set(hwnd, &st.cfg.hotkeys.clone(), false);
         st.hotkey_ids = restored;
         debug_log("oneshot: configured hotkeys unavailable; keeping previous bindings");
         balloon(
@@ -1436,26 +1400,18 @@ pub fn run(cfg: Config) -> i32 {
         }
 
         // Hotkeys.
-        let mut registered: Vec<i32> = Vec::new();
         let hotkeys = state().cfg.hotkeys.clone();
         let specified = state().cfg.key_specified;
-        for (i, hk) in hotkeys.iter().enumerate() {
-            let id = (i + 1) as i32;
-            if RegisterHotKey(Some(tray), id, modifiers_for(hk), vk_for(hk)).is_ok() {
-                registered.push(id);
-            } else {
-                debug_log(&format!("oneshot: could not register hotkey #{id} (already in use?)"));
-            }
-        }
-        if registered.is_empty() {
-            debug_log("oneshot: no hotkey could be registered; exiting");
-            let data = notify_icon_data(tray, icon, "oneshot");
-            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
-            let _ = DestroyWindow(tray);
-            return 1;
-        }
-        if specified && registered.len() != hotkeys.len() {
-            debug_log("oneshot: requested hotkey unavailable; exiting");
+        let registered = register_hotkey_set(tray, &hotkeys, true);
+        let fatal = if registered.is_empty() {
+            Some("oneshot: no hotkey could be registered; exiting")
+        } else if specified && registered.len() != hotkeys.len() {
+            Some("oneshot: requested hotkey unavailable; exiting")
+        } else {
+            None
+        };
+        if let Some(msg) = fatal {
+            debug_log(msg);
             let data = notify_icon_data(tray, icon, "oneshot");
             let _ = Shell_NotifyIconW(NIM_DELETE, &data);
             let _ = DestroyWindow(tray);
@@ -1487,9 +1443,7 @@ pub fn run(cfg: Config) -> i32 {
         let st = state();
         cleanup_capture(st);
         if !dim_dc.is_invalid() {
-            SelectObject(dim_dc, dim_prev);
-            let _ = DeleteObject(dim_bmp.into());
-            let _ = DeleteDC(dim_dc);
+            destroy_cropped(dim_dc, dim_bmp, dim_prev);
         }
         if !icon.is_invalid() {
             let _ = DestroyIcon(icon);

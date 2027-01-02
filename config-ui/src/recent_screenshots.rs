@@ -53,8 +53,6 @@ pub struct ThumbResult {
 
 #[derive(Debug)]
 pub struct CopyResult {
-    #[allow(dead_code)] // carried for the UI's benefit; currently unread
-    pub path: PathBuf,
     pub ok: bool,
     pub error: String,
 }
@@ -76,7 +74,7 @@ pub fn decode_png_file_to_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), Strin
 
     // Header walk: find IHDR constraints before handing off to the
     // decoder (which would happily accept much more).
-    let (width, height, channels) = parse_ihdr(&file)?;
+    let (width, height) = parse_ihdr(&file)?;
 
     let mut decoder = png::Decoder::new(&file[..]);
     // Expand palette/gray/RGB as the decoder prefers; we then map
@@ -100,10 +98,6 @@ pub fn decode_png_file_to_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), Strin
     if raw.len() != width as usize * height as usize * out_channels {
         return Err("The PNG image data is corrupt.".to_string());
     }
-    // The IHDR channels and the decoded layout must agree when no
-    // expansion was needed; EXPAND only ever adds channels (gray ->
-    // gray is untouched, RGB stays RGB), so just use what came back.
-    let _ = channels;
 
     let mut rgba = vec![255u8; width as usize * height as usize * 4];
     for (dst, src) in rgba
@@ -152,8 +146,8 @@ fn map_png_error(e: &png::DecodingError) -> String {
 }
 
 /// Walk chunks to the IHDR and apply the decoder gates. Returns
-/// (width, height, channels).
-fn parse_ihdr(file: &[u8]) -> Result<(u32, u32, usize), String> {
+/// (width, height).
+fn parse_ihdr(file: &[u8]) -> Result<(u32, u32), String> {
     let mut pos = 8usize;
     while pos + 8 <= file.len() {
         let len = u32::from_be_bytes([file[pos], file[pos + 1], file[pos + 2], file[pos + 3]])
@@ -186,17 +180,14 @@ fn parse_ihdr(file: &[u8]) -> Result<(u32, u32, usize), String> {
             if depth != 8 {
                 return Err("Only 8-bit PNG images are supported.".to_string());
             }
-            let channels = match color {
-                0 => 1, // gray
-                2 => 3, // RGB
-                4 => 2, // gray+alpha
-                6 => 4, // RGBA
-                _ => return Err("That PNG color type is not supported.".to_string()),
-            };
+            // Color types: 0 gray, 2 RGB, 4 gray+alpha, 6 RGBA.
+            if !matches!(color, 0 | 2 | 4 | 6) {
+                return Err("That PNG color type is not supported.".to_string());
+            }
             if interlace != 0 {
                 return Err("Interlaced PNG images are not supported.".to_string());
             }
-            return Ok((w, h, channels));
+            return Ok((w, h));
         }
         pos = data_pos + len + 4;
     }
@@ -311,25 +302,9 @@ fn local_breakdown(epoch: i64) -> Option<(i32, u32, u32, u32, u32)> {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 fn local_breakdown(epoch: i64) -> Option<(i32, u32, u32, u32, u32)> {
-    // UTC fallback (Howard Hinnant's civil_from_days).
-    let days = epoch.div_euclid(86_400);
-    let secs = epoch.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    Some((
-        (y + if m <= 2 { 1 } else { 0 }) as i32,
-        m as u32,
-        d as u32,
-        (secs / 3600) as u32,
-        ((secs % 3600) / 60) as u32,
-    ))
+    // UTC fallback (same civil-from-days breakdown the daemon uses).
+    let (y, mo, d, h, mi, _s) = oneshot_common::utc_breakdown(epoch);
+    Some((y, mo, d, h, mi))
 }
 
 // ---------------------------------------------------------------------------
@@ -608,11 +583,7 @@ fn worker_main(inner: Arc<Inner>) {
                     },
                     None => (false, "Copy is not available.".to_string()),
                 };
-                inner.state.lock().unwrap().copy_results.push_back(CopyResult {
-                    path: job.arg,
-                    ok,
-                    error,
-                });
+                inner.state.lock().unwrap().copy_results.push_back(CopyResult { ok, error });
             }
         }
     }

@@ -14,7 +14,7 @@ use imgui::{
     StyleVar, TextureId, TreeNodeFlags, Ui, WindowFlags,
 };
 
-use crate::config_file::Settings;
+use crate::config_file::{trim, Settings};
 use oneshot_common::{parse_hotkey, GlassStyle};
 use crate::recent_screenshots::{CopyFn, RecentScreenshots, ScreenshotEntryInfo};
 
@@ -34,10 +34,7 @@ pub const PANEL_WIDTH: f32 = 440.0;
 // replaces them; see draw_config_ui). Collapsed assumes the recent-
 // screenshots strip open and the "Liquid glass" tree closed.
 pub const PANEL_HEIGHT_COLLAPSED: f32 = 560.0;
-// Collapsed + the glass sliders (~100px), so the buttons below stay
-// at the same screen position whether the tree is open or closed.
-#[allow(dead_code)]
-pub const PANEL_HEIGHT_EXPANDED: f32 = 660.0;
+pub const PANEL_RADIUS: f32 = 18.0;
 
 /// Platform services supplied by the platform main (windows.rs on
 /// Windows, linux.rs on Linux). All callbacks are single-threaded
@@ -72,22 +69,6 @@ pub struct PlatformServices {
     pub drag_image_out: Option<Rc<dyn Fn(&Path)>>,
 }
 
-impl PlatformServices {
-    pub fn none() -> Self {
-        PlatformServices {
-            backdrop_luma: None,
-            browse_save_dir: None,
-            apply_and_save: None,
-            key_down_async: None,
-            create_texture: None,
-            destroy_texture: None,
-            copy_screenshot: None,
-            reveal_screenshot: None,
-            drag_image_out: None,
-        }
-    }
-}
-
 /// One row of the filmstrip. `pending_rgba` holds a decoded
 /// thumbnail waiting for its per-frame upload slot.
 pub struct RecentEntry {
@@ -101,6 +82,35 @@ pub struct RecentEntry {
     pub pending_rgba: Vec<u8>,
     pub pending_w: u32,
     pub pending_h: u32,
+}
+
+impl RecentEntry {
+    fn new(info: ScreenshotEntryInfo) -> Self {
+        RecentEntry {
+            info,
+            texture: None,
+            orig_w: 0,
+            orig_h: 0,
+            tex_w: 0,
+            tex_h: 0,
+            failed: false,
+            pending_rgba: Vec::new(),
+            pending_w: 0,
+            pending_h: 0,
+        }
+    }
+
+    /// Placeholder swapped in while a carried entry is rebuilt.
+    fn blank() -> Self {
+        Self::new(ScreenshotEntryInfo {
+            path: Path::new("").to_path_buf(),
+            filename: String::new(),
+            mtime: 0,
+            size: 0,
+            display_time: String::new(),
+            display_datetime: String::new(),
+        })
+    }
 }
 
 /// Editable state for the one settings panel. Hotkey rows are plain
@@ -216,10 +226,10 @@ impl ConfigUiState {
         out.hotkeys = self
             .hotkey_rows
             .iter()
-            .map(|r| trim_copy(r).to_string())
+            .map(|r| trim(r).to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        out.save_dir = trim_copy(&self.save_dir).to_string();
+        out.save_dir = trim(&self.save_dir).to_string();
         out.autostart = self.autostart;
         out.check_updates = self.check_updates;
         out.glass = self.glass;
@@ -241,10 +251,20 @@ impl Default for ConfigUiState {
     }
 }
 
+/// Dark-backdrop widget fills, shared by the base style and
+/// `push_controls`' dark branch so the two can't drift apart.
+const DARK_FRAME_BG: [f32; 4] = [1.0, 1.0, 1.0, 0.22];
+const DARK_FRAME_BG_HOVERED: [f32; 4] = [1.0, 1.0, 1.0, 0.32];
+const DARK_FRAME_BG_ACTIVE: [f32; 4] = [1.0, 1.0, 1.0, 0.40];
+const DARK_BUTTON: [f32; 4] = [1.0, 1.0, 1.0, 0.20];
+const DARK_BUTTON_HOVERED: [f32; 4] = [1.0, 1.0, 1.0, 0.32];
+const DARK_BUTTON_ACTIVE: [f32; 4] = [1.0, 1.0, 1.0, 0.45];
+const DARK_SLIDER_GRAB: [f32; 4] = [1.0, 1.0, 1.0, 0.75];
+const DARK_SLIDER_GRAB_ACTIVE: [f32; 4] = [1.0, 1.0, 1.0, 0.95];
+
 /// The glass-panel palette. Panels are drawn by the platform glass
 /// pass; let them show through. Applied once at context creation
-/// (the values are constant, so the C++ version's per-frame reset
-/// is unnecessary).
+/// (the values are constant).
 pub fn apply_glass_style(style: &mut imgui::Style) {
     let mut set = |idx: StyleColor, c: [f32; 4]| style.colors[idx as usize] = c;
     set(StyleColor::WindowBg, [0.0, 0.0, 0.0, 0.0]);
@@ -253,24 +273,20 @@ pub fn apply_glass_style(style: &mut imgui::Style) {
     set(StyleColor::Border, [1.0, 1.0, 1.0, 0.18]);
     // Base palette for dark backdrops; push_controls() inverts per
     // widget when the desktop behind that widget is bright.
-    set(StyleColor::FrameBg, [1.0, 1.0, 1.0, 0.22]);
-    set(StyleColor::FrameBgHovered, [1.0, 1.0, 1.0, 0.32]);
-    set(StyleColor::FrameBgActive, [1.0, 1.0, 1.0, 0.40]);
-    set(StyleColor::Button, [1.0, 1.0, 1.0, 0.20]);
-    set(StyleColor::ButtonHovered, [1.0, 1.0, 1.0, 0.32]);
-    set(StyleColor::ButtonActive, [1.0, 1.0, 1.0, 0.45]);
+    set(StyleColor::FrameBg, DARK_FRAME_BG);
+    set(StyleColor::FrameBgHovered, DARK_FRAME_BG_HOVERED);
+    set(StyleColor::FrameBgActive, DARK_FRAME_BG_ACTIVE);
+    set(StyleColor::Button, DARK_BUTTON);
+    set(StyleColor::ButtonHovered, DARK_BUTTON_HOVERED);
+    set(StyleColor::ButtonActive, DARK_BUTTON_ACTIVE);
     set(StyleColor::Header, [1.0, 1.0, 1.0, 0.18]);
     set(StyleColor::HeaderHovered, [1.0, 1.0, 1.0, 0.28]);
-    set(StyleColor::SliderGrab, [1.0, 1.0, 1.0, 0.75]);
-    set(StyleColor::SliderGrabActive, [1.0, 1.0, 1.0, 0.95]);
+    set(StyleColor::SliderGrab, DARK_SLIDER_GRAB);
+    set(StyleColor::SliderGrabActive, DARK_SLIDER_GRAB_ACTIVE);
     set(StyleColor::CheckMark, [1.0, 1.0, 1.0, 0.9]);
-    style.window_rounding = 18.0;
+    style.window_rounding = PANEL_RADIUS;
     style.child_rounding = 14.0;
     style.frame_rounding = 8.0;
-}
-
-fn trim_copy(s: &str) -> &str {
-    s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'))
 }
 
 // ---------------------------------------------------------------------------
@@ -281,9 +297,8 @@ fn trim_copy(s: &str) -> &str {
 // keep the light one. Widget fills are translucent, so their alphas
 // are tuned for the result.
 
-/// The 12 pushed style colors; drop (or `pop`) rewinds the stack.
-#[allow(dead_code)]
-struct Controls<'ui>(Vec<ColorStackToken<'ui>>);
+/// The pushed style colors; dropping the tokens rewinds the stack.
+type Controls<'ui> = Vec<ColorStackToken<'ui>>;
 
 fn light_at(services: &PlatformServices, min: [f32; 2], size: [f32; 2]) -> bool {
     let Some(f) = &services.backdrop_luma else {
@@ -306,14 +321,14 @@ fn push_controls<'ui>(ui: &'ui Ui, light: bool) -> Controls<'ui> {
         [0.93, 0.93, 0.95, 0.50],
         [0.07, 0.07, 0.09, 0.55],
     );
-    let frame = v([1.0, 1.0, 1.0, 0.22], [0.05, 0.05, 0.07, 0.16]);
-    let frame_hover = v([1.0, 1.0, 1.0, 0.32], [0.05, 0.05, 0.07, 0.24]);
-    let frame_active = v([1.0, 1.0, 1.0, 0.40], [0.05, 0.05, 0.07, 0.32]);
-    let button = v([1.0, 1.0, 1.0, 0.20], [0.05, 0.05, 0.07, 0.20]);
-    let button_hover = v([1.0, 1.0, 1.0, 0.32], [0.05, 0.05, 0.07, 0.30]);
-    let button_active = v([1.0, 1.0, 1.0, 0.45], [0.05, 0.05, 0.07, 0.40]);
-    let grab = v([1.0, 1.0, 1.0, 0.75], [0.07, 0.07, 0.09, 0.80]);
-    let grab_active = v([1.0, 1.0, 1.0, 0.95], [0.07, 0.07, 0.09, 0.95]);
+    let frame = v(DARK_FRAME_BG, [0.05, 0.05, 0.07, 0.16]);
+    let frame_hover = v(DARK_FRAME_BG_HOVERED, [0.05, 0.05, 0.07, 0.24]);
+    let frame_active = v(DARK_FRAME_BG_ACTIVE, [0.05, 0.05, 0.07, 0.32]);
+    let button = v(DARK_BUTTON, [0.05, 0.05, 0.07, 0.20]);
+    let button_hover = v(DARK_BUTTON_HOVERED, [0.05, 0.05, 0.07, 0.30]);
+    let button_active = v(DARK_BUTTON_ACTIVE, [0.05, 0.05, 0.07, 0.40]);
+    let grab = v(DARK_SLIDER_GRAB, [0.07, 0.07, 0.09, 0.80]);
+    let grab_active = v(DARK_SLIDER_GRAB_ACTIVE, [0.07, 0.07, 0.09, 0.95]);
     let separator = v([1.0, 1.0, 1.0, 0.25], [0.0, 0.0, 0.0, 0.35]);
     let tokens = vec![
         ui.push_style_color(StyleColor::Text, text),
@@ -329,7 +344,7 @@ fn push_controls<'ui>(ui: &'ui Ui, light: bool) -> Controls<'ui> {
         ui.push_style_color(StyleColor::SliderGrabActive, grab_active),
         ui.push_style_color(StyleColor::Separator, separator),
     ];
-    Controls(tokens)
+    tokens
 }
 
 fn small_button_size(ui: &Ui, label: &str) -> [f32; 2] {
@@ -384,7 +399,7 @@ fn destroy_entry_texture(services: &PlatformServices, entry: &mut RecentEntry) {
 }
 
 fn effective_recent_dir(state: &ConfigUiState) -> String {
-    let dir = trim_copy(&state.save_dir);
+    let dir = trim(&state.save_dir);
     if dir.is_empty() {
         state.base.save_dir.clone()
     } else {
@@ -428,6 +443,15 @@ fn evict_recent_textures_if_needed(
     }
 }
 
+/// Path -> entry index, for merging worker results by file.
+fn entry_index(entries: &[RecentEntry]) -> HashMap<String, usize> {
+    let mut index = HashMap::with_capacity(entries.len());
+    for (i, e) in entries.iter().enumerate() {
+        index.insert(e.info.path.to_string_lossy().into_owned(), i);
+    }
+    index
+}
+
 /// Drain worker results and trigger scans. Runs before any widget is
 /// drawn this frame; all work here is bounded and I/O-free.
 fn poll_recent_screenshots(ui: &Ui, state: &mut ConfigUiState, services: &PlatformServices) {
@@ -458,10 +482,7 @@ fn poll_recent_screenshots(ui: &Ui, state: &mut ConfigUiState, services: &Platfo
         if scan.dir.to_string_lossy() != eff_dir {
             continue; // stale: dir changed meanwhile
         }
-        let mut old_index: HashMap<String, usize> = HashMap::new();
-        for (i, e) in state.recent_entries.iter().enumerate() {
-            old_index.insert(e.info.path.to_string_lossy().into_owned(), i);
-        }
+        let old_index = entry_index(&state.recent_entries);
         let mut carried = vec![false; state.recent_entries.len()];
         let mut fresh: Vec<RecentEntry> = Vec::with_capacity(scan.entries.len());
         for info in scan.entries {
@@ -469,28 +490,8 @@ fn poll_recent_screenshots(ui: &Ui, state: &mut ConfigUiState, services: &Platfo
             match old_index.get(&key) {
                 Some(&idx) if !carried[idx] => {
                     carried[idx] = true;
-                    let mut entry = std::mem::replace(
-                        &mut state.recent_entries[idx],
-                        RecentEntry {
-                            info: ScreenshotEntryInfo {
-                                path: Path::new("").to_path_buf(),
-                                filename: String::new(),
-                                mtime: 0,
-                                size: 0,
-                                display_time: String::new(),
-                                display_datetime: String::new(),
-                            },
-                            texture: None,
-                            orig_w: 0,
-                            orig_h: 0,
-                            tex_w: 0,
-                            tex_h: 0,
-                            failed: false,
-                            pending_rgba: Vec::new(),
-                            pending_w: 0,
-                            pending_h: 0,
-                        },
-                    );
+                    let mut entry =
+                        std::mem::replace(&mut state.recent_entries[idx], RecentEntry::blank());
                     // A changed file (e.g. one still being written
                     // when its first decode failed) gets another chance.
                     if entry.info.size != info.size || entry.info.mtime != info.mtime {
@@ -499,18 +500,7 @@ fn poll_recent_screenshots(ui: &Ui, state: &mut ConfigUiState, services: &Platfo
                     entry.info = info;
                     fresh.push(entry);
                 }
-                _ => fresh.push(RecentEntry {
-                    info,
-                    texture: None,
-                    orig_w: 0,
-                    orig_h: 0,
-                    tex_w: 0,
-                    tex_h: 0,
-                    failed: false,
-                    pending_rgba: Vec::new(),
-                    pending_w: 0,
-                    pending_h: 0,
-                }),
+                _ => fresh.push(RecentEntry::new(info)),
             }
         }
         for (i, taken) in carried.iter().enumerate() {
@@ -541,9 +531,7 @@ fn poll_recent_screenshots(ui: &Ui, state: &mut ConfigUiState, services: &Platfo
     while let Some(thumb) = state.recent.poll_thumb() {
         if !have_index {
             have_index = true;
-            for (i, e) in state.recent_entries.iter().enumerate() {
-                index.insert(e.info.path.to_string_lossy().into_owned(), i);
-            }
+            index = entry_index(&state.recent_entries);
         }
         let thumb_key = thumb.path.to_string_lossy().into_owned();
         let Some(&idx) = index.get(&thumb_key) else {
@@ -642,23 +630,8 @@ fn ellipsize_to_width(ui: &Ui, text: &str, max_width: f32) -> String {
 /// names pass through unchanged (the caller ellipsizes to the cell
 /// width).
 fn recent_display_name(filename: &str) -> String {
-    let prefix = "oneshot-";
-    if filename.starts_with(prefix)
-        && filename.len() == prefix.len() + 15 + 4
-        && filename.ends_with(".png")
-    {
-        let s = &filename[prefix.len()..prefix.len() + 15];
-        return format!(
-            "{}-{}-{} {}:{}:{}",
-            &s[0..4],
-            &s[4..6],
-            &s[6..8],
-            &s[9..11],
-            &s[11..13],
-            &s[13..15]
-        );
-    }
-    filename.to_string()
+    oneshot_common::screenshot_timestamp_from_name(filename)
+        .unwrap_or_else(|| filename.to_string())
 }
 
 fn format_file_size(size: u64) -> String {
@@ -731,13 +704,11 @@ fn draw_recent_screenshots(ui: &Ui, state: &mut ConfigUiState, services: &Platfo
     if state.recent_entries.is_empty() {
         if !state.recent_dir_exists {
             draw_disabled_line(ui, "Save folder doesn't exist yet:");
-            let w = ui.content_region_avail()[0];
-            draw_disabled_line(ui, &ellipsize_to_width(ui, &eff_dir, w));
         } else {
             draw_disabled_line(ui, "No PNG screenshots in this folder yet.");
-            let w = ui.content_region_avail()[0];
-            draw_disabled_line(ui, &ellipsize_to_width(ui, &eff_dir, w));
         }
+        let w = ui.content_region_avail()[0];
+        draw_disabled_line(ui, &ellipsize_to_width(ui, &eff_dir, w));
         return;
     }
 
@@ -749,15 +720,13 @@ fn draw_recent_screenshots(ui: &Ui, state: &mut ConfigUiState, services: &Platfo
 
     let _var1 = ui.push_style_var(StyleVar::WindowPadding([8.0, 8.0]));
     let _var2 = ui.push_style_var(StyleVar::ScrollbarSize(10.0));
-    let built = ui
-        .child_window("##recentstrip")
+    ui.child_window("##recentstrip")
         .size([-1.0, strip_h])
         .border(true)
         .flags(WindowFlags::HORIZONTAL_SCROLLBAR)
         .build(|| {
-            draw_recent_strip(ui, state, services, eff_dir.clone(), cell_h, strip_h, stride, count);
+            draw_recent_strip(ui, state, services, cell_h, strip_h, stride, count);
         });
-    let _ = built;
 
     // Footer: transient copy feedback, else the folder being shown.
     let now = ui.time();
@@ -795,7 +764,6 @@ fn draw_recent_strip(
     ui: &Ui,
     state: &mut ConfigUiState,
     services: &PlatformServices,
-    eff_dir: String,
     cell_h: f32,
     strip_h: f32,
     stride: f32,
@@ -905,8 +873,7 @@ fn draw_recent_strip(
         .rounding(8.0)
         .build();
 
-        let activated_button = ui.invisible_button("##cell", [RECENT_CELL_W, cell_h]);
-        let _ = activated_button;
+        ui.invisible_button("##cell", [RECENT_CELL_W, cell_h]);
         let hovered = ui.is_item_hovered();
         let item_activated = ui.is_item_activated();
         let item_active = ui.is_item_active();
@@ -1055,7 +1022,6 @@ fn draw_recent_strip(
         origin[1],
     ]);
     ui.dummy([RECENT_CELL_W, cell_h]);
-    let _ = eff_dir;
 }
 
 // ---------------------------------------------------------------------------
@@ -1115,8 +1081,9 @@ fn current_modifiers(ui: &Ui, services: &PlatformServices) -> Modifiers {
     }
 }
 
-fn pending_modifiers_text(ui: &Ui, services: &PlatformServices) -> String {
-    let m = current_modifiers(ui, services);
+/// Held modifiers as a spec prefix, e.g. `"ctrl+alt+"` (empty when
+/// none). Shared by the live-feedback hint and recordings.
+fn modifiers_prefix(m: &Modifiers) -> String {
     let mut out = String::new();
     if m.ctrl {
         out.push_str("ctrl+");
@@ -1133,9 +1100,13 @@ fn pending_modifiers_text(ui: &Ui, services: &PlatformServices) -> String {
     out
 }
 
+fn pending_modifiers_text(ui: &Ui, services: &PlatformServices) -> String {
+    modifiers_prefix(&current_modifiers(ui, services))
+}
+
 /// imgui-rs 0.12's `Key` enum stops at F12, but the underlying
 /// ImGuiKey values for F13..F24 are contiguous after F1.
-fn key_offset(base: Key, offset: u32) -> Key {
+pub(crate) fn key_offset(base: Key, offset: u32) -> Key {
     unsafe { std::mem::transmute::<u32, Key>(base as u32 + offset) }
 }
 
@@ -1220,19 +1191,7 @@ fn poll_key_capture(
         match hit {
             Some(name) => {
                 let m = current_modifiers(ui, services);
-                let mut spec = String::new();
-                if m.ctrl {
-                    spec.push_str("ctrl+");
-                }
-                if m.alt {
-                    spec.push_str("alt+");
-                }
-                if m.shift {
-                    spec.push_str("shift+");
-                }
-                if m.super_key {
-                    spec.push_str("super+");
-                }
+                let mut spec = modifiers_prefix(&m);
                 spec.push_str(name);
                 CaptureResult::Captured(spec)
             }
@@ -1297,15 +1256,13 @@ pub fn draw_config_ui(
         | WindowFlags::NO_MOVE
         | WindowFlags::NO_COLLAPSE
         | WindowFlags::NO_SCROLLBAR;
-    let built = ui
-        .window("oneshot-config")
+    ui.window("oneshot-config")
         .position([PANEL_MARGIN, PANEL_MARGIN], Condition::Always)
         .size([PANEL_WIDTH, state.panel_height], Condition::Always)
         .flags(flags)
         .build(|| {
             draw_panel(ui, state, services, glass_rects, esc_consumed_by_capture);
         });
-    let _ = built;
 }
 
 fn draw_panel(
@@ -1386,7 +1343,6 @@ fn draw_panel(
             let pos = ui.cursor_screen_pos();
             let _c = push_controls(ui, light_at(services, pos, [row_input_w, row_button_h]));
             let hint = if capturing { "press keys..." } else { "ctrl+alt+shift+s" };
-            // Cap at the old fixed buffer's usable length (95 chars).
             let mut builder = ui.input_text("##hotkey", &mut state.hotkey_rows[i]).hint(hint);
             if capturing {
                 builder = builder.read_only(true);
@@ -1413,7 +1369,7 @@ fn draw_panel(
             }
         }
 
-        let spec = trim_copy(&state.hotkey_rows[i]).to_string();
+        let spec = trim(&state.hotkey_rows[i]).to_string();
         if !spec.is_empty() {
             any_nonempty = true;
             if let Err(error) = parse_hotkey(&spec) {
@@ -1516,10 +1472,10 @@ fn draw_panel(
         state.glass_open = ui.collapsing_header("Liquid glass", TreeNodeFlags::empty());
     }
     if state.glass_open {
-        draw_slider(ui, services, "Blur radius", &mut state.glass.blur_radius_px, 0.0, 64.0, "%.0f px");
-        draw_slider(ui, services, "Refraction", &mut state.glass.refraction_px, 0.0, 40.0, "%.0f px");
-        draw_slider(ui, services, "Dispersion", &mut state.glass.dispersion, 0.0, 2.0, "%.2f");
-        draw_slider(ui, services, "Tint", &mut state.glass.tint_alpha, 0.0, 0.5, "%.2f");
+        draw_slider(ui, services, "Blur radius", &mut state.glass.blur_radius_px, GlassStyle::BLUR_RADIUS_PX_RANGE.0, GlassStyle::BLUR_RADIUS_PX_RANGE.1, "%.0f px");
+        draw_slider(ui, services, "Refraction", &mut state.glass.refraction_px, GlassStyle::REFRACTION_PX_RANGE.0, GlassStyle::REFRACTION_PX_RANGE.1, "%.0f px");
+        draw_slider(ui, services, "Dispersion", &mut state.glass.dispersion, GlassStyle::DISPERSION_RANGE.0, GlassStyle::DISPERSION_RANGE.1, "%.2f");
+        draw_slider(ui, services, "Tint", &mut state.glass.tint_alpha, GlassStyle::TINT_ALPHA_RANGE.0, GlassStyle::TINT_ALPHA_RANGE.1, "%.2f");
     }
     // panel_height is measured from the drawn content at the end of
     // the frame (below), so expanded sections (glass sliders, the
@@ -1597,7 +1553,7 @@ fn draw_panel(
     glass_rects.push(GlassRect {
         min: ui.window_pos(),
         size: ui.window_size(),
-        radius: 18.0,
+        radius: PANEL_RADIUS,
     });
 }
 
