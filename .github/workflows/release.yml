@@ -62,7 +62,11 @@ jobs:
           export DISPLAY=:99 WINEDEBUG=-all
           Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp & sleep 1
           timeout 60 wine target/release/oneshot.exe --version
-          timeout 60 wine target/release/oneshot-config.exe --frames=5
+          # NOTE: no oneshot-config --frames smoke under Wine: its
+          # D3D11/DXGI path renders at seconds-per-frame under
+          # software rendering headless and blows the timeout.
+          # Config rendering is covered by the Linux Xvfb smoke
+          # in ci.yml and by native-Windows runs.
 
       - name: Checksums + update manifest
         env:
