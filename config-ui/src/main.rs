@@ -191,25 +191,24 @@ impl<B: Backend> App<B> {
             let _ = platform.prepare_frame(io, window);
         }
 
-        let frame_outcome;
         {
             let ui = self.context.as_mut().unwrap().frame();
             let services = self.services.as_ref().unwrap();
             let state = self.state.as_mut().unwrap();
-            draw_config_ui(&ui, state, services, &mut self.glass_rects);
+            draw_config_ui(ui, state, services, &mut self.glass_rects);
             let glass = state.glass;
             let panel_height = state.panel_height;
             let glass_rects = &self.glass_rects;
             let window = self.window.as_ref().unwrap();
             let backend = self.backend.as_mut().unwrap();
-            backend.before_render(&ui, glass_rects, &glass);
+            backend.before_render(ui, glass_rects, &glass);
             backend.apply_panel_height(window, panel_height);
         }
         let draw_data = self.context.as_mut().unwrap().render();
         let glass = self.state.as_ref().unwrap().glass;
         let glass_rects = &self.glass_rects;
         let window = self.window.as_ref().unwrap();
-        frame_outcome = self
+        let frame_outcome = self
             .backend
             .as_mut()
             .unwrap()
@@ -403,7 +402,7 @@ fn real_main() -> i32 {
     #[cfg(windows)]
     {
         windows::init_process();
-        return run_with(windows::WindowsBackend::new(parsed.clone()), parsed);
+        run_with(windows::WindowsBackend::new(parsed.clone()), parsed)
     }
     #[cfg(target_os = "linux")]
     {

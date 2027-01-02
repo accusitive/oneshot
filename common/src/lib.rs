@@ -113,8 +113,8 @@ pub fn parse_hotkey(spec: &str) -> Result<Hotkey, String> {
         }
         return Err(format!("unsupported key {k:?}"));
     }
-    if k.starts_with('f') {
-        if let Ok(n) = k[1..].parse::<u8>() {
+    if let Some(rest) = k.strip_prefix('f') {
+        if let Ok(n) = rest.parse::<u8>() {
             if (1..=24).contains(&n) {
                 hk.key = Key::F(n);
                 return Ok(hk);
@@ -183,6 +183,7 @@ impl GlassStyle {
 /// editor and ignored by the daemon beyond validation.
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // autostart/glass/extra: editor-owned, daemon never reads them
+#[derive(Default)]
 pub struct PersistedConfig {
     pub hotkeys: Option<Vec<Hotkey>>,
     pub save_dir: Option<PathBuf>,
@@ -193,19 +194,6 @@ pub struct PersistedConfig {
     /// ignores them; the editor writes them back verbatim on save so
     /// hand-edits and future settings survive the editor.
     pub extra: Vec<(String, String)>,
-}
-
-impl Default for PersistedConfig {
-    fn default() -> Self {
-        PersistedConfig {
-            hotkeys: None,
-            save_dir: None,
-            autostart: None,
-            check_updates: None,
-            glass: GlassStyle::default(),
-            extra: Vec::new(),
-        }
-    }
 }
 
 /// Non-empty environment variable, or `None` when unset/empty.

@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use crate::frame::Frame;
 
 fn png_err(err: png::EncodingError) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, err.to_string())
+    io::Error::other(err.to_string())
 }
 
 pub fn write_png<W: Write>(w: &mut W, frame: &Frame) -> io::Result<()> {
@@ -23,7 +23,7 @@ pub fn write_png<W: Write>(w: &mut W, frame: &Frame) -> io::Result<()> {
         let mut row = vec![0u8; row_bytes];
         for y in 0..frame.height as usize {
             let src = &frame.pixels[y * row_bytes..(y + 1) * row_bytes];
-            for (dst, src_px) in row.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            for (dst, src_px) in row.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
                 dst[0] = src_px[2]; // R
                 dst[1] = src_px[1]; // G
                 dst[2] = src_px[0]; // B

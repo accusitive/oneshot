@@ -542,7 +542,7 @@ impl Dx11Renderer {
 
         let layout_desc = [
             D3D11_INPUT_ELEMENT_DESC {
-                SemanticName: windows::core::PCSTR(b"POSITION\0".as_ptr()),
+                SemanticName: windows::core::PCSTR(c"POSITION".as_ptr() as *const u8),
                 SemanticIndex: 0,
                 Format: DXGI_FORMAT_R32G32_FLOAT,
                 InputSlot: 0,
@@ -551,7 +551,7 @@ impl Dx11Renderer {
                 InstanceDataStepRate: 0,
             },
             D3D11_INPUT_ELEMENT_DESC {
-                SemanticName: windows::core::PCSTR(b"TEXCOORD\0".as_ptr()),
+                SemanticName: windows::core::PCSTR(c"TEXCOORD".as_ptr() as *const u8),
                 SemanticIndex: 0,
                 Format: DXGI_FORMAT_R32G32_FLOAT,
                 InputSlot: 0,
@@ -560,7 +560,7 @@ impl Dx11Renderer {
                 InstanceDataStepRate: 0,
             },
             D3D11_INPUT_ELEMENT_DESC {
-                SemanticName: windows::core::PCSTR(b"COLOR\0".as_ptr()),
+                SemanticName: windows::core::PCSTR(c"COLOR".as_ptr() as *const u8),
                 SemanticIndex: 0,
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                 InputSlot: 0,
@@ -572,17 +572,21 @@ impl Dx11Renderer {
         let input_layout = dev_create_input_layout(&device, &layout_desc, vs_bytes)
             .map_err(|e| format!("CreateInputLayout: {e}"))?;
 
-        let mut cb_desc = D3D11_BUFFER_DESC::default();
-        cb_desc.ByteWidth = std::mem::size_of::<[[f32; 4]; 4]>() as u32;
-        cb_desc.Usage = D3D11_USAGE_DYNAMIC;
-        cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER.0 as u32;
-        cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE.0 as u32;
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<[[f32; 4]; 4]>() as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
         let constant_buffer = dev_create_buffer(&device, &cb_desc, None)
             .map_err(|e| format!("CreateBuffer(constants): {e}"))?;
 
-        let mut blend_desc = D3D11_BLEND_DESC::default();
-        blend_desc.AlphaToCoverageEnable = false.into();
-        blend_desc.IndependentBlendEnable = false.into();
+        let mut blend_desc = D3D11_BLEND_DESC {
+            AlphaToCoverageEnable: false.into(),
+            IndependentBlendEnable: false.into(),
+            ..Default::default()
+        };
         for rt in &mut blend_desc.RenderTarget {
             rt.BlendEnable = true.into();
             rt.SrcBlend = D3D11_BLEND_SRC_ALPHA;
@@ -596,31 +600,37 @@ impl Dx11Renderer {
         let blend_state = dev_create_blend_state(&device, &blend_desc)
             .map_err(|e| format!("CreateBlendState: {e}"))?;
 
-        let mut rast_desc = D3D11_RASTERIZER_DESC::default();
-        rast_desc.FillMode = D3D11_FILL_SOLID;
-        rast_desc.CullMode = D3D11_CULL_NONE;
-        rast_desc.ScissorEnable = true.into();
+        let rast_desc = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            ScissorEnable: true.into(),
+            ..Default::default()
+        };
         let rasterizer_state = dev_create_rasterizer_state(&device, &rast_desc)
             .map_err(|e| format!("CreateRasterizerState: {e}"))?;
 
-        let mut ds_desc = D3D11_DEPTH_STENCIL_DESC::default();
-        ds_desc.DepthEnable = false.into();
-        ds_desc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-        ds_desc.DepthFunc = D3D11_COMPARISON_ALWAYS;
-        ds_desc.StencilEnable = false.into();
+        let ds_desc = D3D11_DEPTH_STENCIL_DESC {
+            DepthEnable: false.into(),
+            DepthWriteMask: D3D11_DEPTH_WRITE_MASK_ZERO,
+            DepthFunc: D3D11_COMPARISON_ALWAYS,
+            StencilEnable: false.into(),
+            ..Default::default()
+        };
         let depth_stencil_state = dev_create_depth_stencil_state(&device, &ds_desc)
             .map_err(|e| format!("CreateDepthStencilState: {e}"))?;
 
-        let mut samp_desc = D3D11_SAMPLER_DESC::default();
-        samp_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-        samp_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-        samp_desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-        samp_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        samp_desc.MipLODBias = 0.0;
-        samp_desc.MaxAnisotropy = 1;
-        samp_desc.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
-        samp_desc.MinLOD = 0.0;
-        samp_desc.MaxLOD = f32::MAX;
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
         let sampler_state = dev_create_sampler_state(&device, &samp_desc)
             .map_err(|e| format!("CreateSamplerState: {e}"))?;
 
@@ -645,8 +655,7 @@ impl Dx11Renderer {
 
     fn create_font_texture(&mut self, fonts: &mut FontAtlas) {
         let tex = fonts.build_rgba32_texture();
-        let (w, h, data) = (tex.width as u32, tex.height as u32, tex.data.to_vec());
-        drop(tex);
+        let (w, h, data) = (tex.width, tex.height, tex.data.to_vec());
         if let Some(id) = self.create_texture_raw(w, h, &data) {
             fonts.tex_id = id;
         }
@@ -661,15 +670,20 @@ impl Dx11Renderer {
         if w == 0 || h == 0 {
             return None;
         }
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        desc.Width = w;
-        desc.Height = h;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                ..Default::default()
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
         let init = D3D11_SUBRESOURCE_DATA {
             pSysMem: rgba.as_ptr() as *const c_void,
             SysMemPitch: w * 4,
@@ -693,11 +707,13 @@ impl Dx11Renderer {
             while size < vtx_total {
                 size *= 3 / 2;
             }
-            let mut desc = D3D11_BUFFER_DESC::default();
-            desc.ByteWidth = (size * std::mem::size_of::<imgui::DrawVert>()) as u32;
-            desc.Usage = D3D11_USAGE_DYNAMIC;
-            desc.BindFlags = D3D11_BIND_VERTEX_BUFFER.0 as u32;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE.0 as u32;
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: (size * std::mem::size_of::<imgui::DrawVert>()) as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
             match dev_create_buffer(&self.device, &desc, None) {
                 Ok(buf) => {
                     self.vertex_buffer = Some(buf);
@@ -711,11 +727,13 @@ impl Dx11Renderer {
             while size < idx_total {
                 size *= 3 / 2;
             }
-            let mut desc = D3D11_BUFFER_DESC::default();
-            desc.ByteWidth = (size * std::mem::size_of::<imgui::DrawIdx>()) as u32;
-            desc.Usage = D3D11_USAGE_DYNAMIC;
-            desc.BindFlags = D3D11_BIND_INDEX_BUFFER.0 as u32;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE.0 as u32;
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: (size * std::mem::size_of::<imgui::DrawIdx>()) as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_INDEX_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
             match dev_create_buffer(&self.device, &desc, None) {
                 Ok(buf) => {
                     self.index_buffer = Some(buf);
@@ -759,11 +777,11 @@ impl Dx11Renderer {
                 std::ptr::copy_nonoverlapping(
                     buf.as_ptr() as *const u8,
                     dst.add(vtx_offset_bytes),
-                    buf.len() * std::mem::size_of::<imgui::DrawVert>(),
+                    std::mem::size_of_val(buf),
                 );
-                vtx_offset_bytes += buf.len() * std::mem::size_of::<imgui::DrawVert>();
+                vtx_offset_bytes += std::mem::size_of_val(buf);
             }
-            let _ = self.context.Unmap(&vb, 0);
+            self.context.Unmap(&vb, 0);
 
             if self
                 .context
@@ -779,11 +797,11 @@ impl Dx11Renderer {
                 std::ptr::copy_nonoverlapping(
                     buf.as_ptr() as *const u8,
                     dst.add(idx_offset_bytes),
-                    buf.len() * std::mem::size_of::<imgui::DrawIdx>(),
+                    std::mem::size_of_val(buf),
                 );
-                idx_offset_bytes += buf.len() * std::mem::size_of::<imgui::DrawIdx>();
+                idx_offset_bytes += std::mem::size_of_val(buf);
             }
-            let _ = self.context.Unmap(&ib, 0);
+            self.context.Unmap(&ib, 0);
         }
 
         let ctx = &self.context;
@@ -840,7 +858,7 @@ impl Dx11Renderer {
                     mapped.pData as *mut u8,
                     std::mem::size_of::<[[f32; 4]; 4]>(),
                 );
-                let _ = self.context.Unmap(&self.constant_buffer, 0);
+                self.context.Unmap(&self.constant_buffer, 0);
             }
         }
 
@@ -1111,14 +1129,19 @@ impl GlassApp {
             .cast()
             .map_err(|e| format!("Query IDXGIOutput1 failed ({e})"))?;
 
-        let mut sd = DXGI_SWAP_CHAIN_DESC1::default();
-        sd.Width = client_w.max(1);
-        sd.Height = client_h.max(1);
-        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; // pass-through, no gamma conversion
-        sd.SampleDesc.Count = 1;
-        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sd.BufferCount = 2;
-        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        let sd = DXGI_SWAP_CHAIN_DESC1 {
+            Width: client_w.max(1),
+            Height: client_h.max(1),
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM, // pass-through, no gamma conversion
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                ..Default::default()
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            ..Default::default()
+        };
         let swap_chain = factory
             .CreateSwapChainForHwnd(&device, hwnd, &sd, None, None)
             .map_err(|e| format!("CreateSwapChainForHwnd failed ({e})"))?;
@@ -1280,43 +1303,54 @@ impl GlassApp {
         };
         let vs = must(FULLSCREEN_VS, "main", "vs_5_0")?;
         let (p, l) = unsafe { (vs.GetBufferPointer() as *const u8, vs.GetBufferSize()) };
-        let fs_vs = dev_create_vertex_shader(&device, unsafe { std::slice::from_raw_parts(p, l) })
+        let fs_vs = dev_create_vertex_shader(device, unsafe { std::slice::from_raw_parts(p, l) })
             .map_err(|e| e.to_string())?;
         let vs = must(GLASS_VS, "main", "vs_5_0")?;
         let (p, l) = unsafe { (vs.GetBufferPointer() as *const u8, vs.GetBufferSize()) };
         let glass_vs_bytes = unsafe { std::slice::from_raw_parts(p, l) }.to_vec();
-        let glass_vs = dev_create_vertex_shader(&device, &glass_vs_bytes)
+        let glass_vs = dev_create_vertex_shader(device, &glass_vs_bytes)
             .map_err(|e| e.to_string())?;
         let ps = must(COMPOSITE_PS, "main", "ps_5_0")?;
         let (p, l) = unsafe { (ps.GetBufferPointer() as *const u8, ps.GetBufferSize()) };
-        let composite_ps = dev_create_pixel_shader(&device, unsafe { std::slice::from_raw_parts(p, l) })
+        let composite_ps = dev_create_pixel_shader(device, unsafe { std::slice::from_raw_parts(p, l) })
             .map_err(|e| e.to_string())?;
         let ps = must(BACKGROUND_PS, "main", "ps_5_0")?;
         let (p, l) = unsafe { (ps.GetBufferPointer() as *const u8, ps.GetBufferSize()) };
-        let background_ps = dev_create_pixel_shader(&device, unsafe { std::slice::from_raw_parts(p, l) })
+        let background_ps = dev_create_pixel_shader(device, unsafe { std::slice::from_raw_parts(p, l) })
             .map_err(|e| e.to_string())?;
         let ps = must(GLASS_PS, "main", "ps_5_0")?;
         let (p, l) = unsafe { (ps.GetBufferPointer() as *const u8, ps.GetBufferSize()) };
-        let glass_ps = dev_create_pixel_shader(&device, unsafe { std::slice::from_raw_parts(p, l) })
+        let glass_ps = dev_create_pixel_shader(device, unsafe { std::slice::from_raw_parts(p, l) })
             .map_err(|e| e.to_string())?;
 
-        let mut cbd = D3D11_BUFFER_DESC::default();
-        cbd.ByteWidth = std::mem::size_of::<SimpleCbData>() as u32;
-        cbd.Usage = D3D11_USAGE_DYNAMIC;
-        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER.0 as u32;
-        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE.0 as u32;
-        let simple_cb = dev_create_buffer(&device, &cbd, None)
-            .map_err(|e| e.to_string())?;
-        cbd.ByteWidth = std::mem::size_of::<GlassCbData>() as u32;
-        let glass_cb = dev_create_buffer(&device, &cbd, None)
-            .map_err(|e| e.to_string())?;
+        let cb_desc = |byte_width: u32| D3D11_BUFFER_DESC {
+            ByteWidth: byte_width,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let simple_cb = dev_create_buffer(
+            device,
+            &cb_desc(std::mem::size_of::<SimpleCbData>() as u32),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let glass_cb = dev_create_buffer(
+            device,
+            &cb_desc(std::mem::size_of::<GlassCbData>() as u32),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
 
-        let mut vbd = D3D11_BUFFER_DESC::default();
-        vbd.ByteWidth = (std::mem::size_of::<[f32; 2]>() * 4) as u32;
-        vbd.Usage = D3D11_USAGE_DYNAMIC;
-        vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER.0 as u32;
-        vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE.0 as u32;
-        let quad_vb = dev_create_buffer(&device, &vbd, None)
+        let vbd = D3D11_BUFFER_DESC {
+            ByteWidth: (std::mem::size_of::<[f32; 2]>() * 4) as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let quad_vb = dev_create_buffer(device, &vbd, None)
             .map_err(|e| e.to_string())?;
 
         let idx: [u32; 6] = [0, 1, 2, 0, 2, 3];
@@ -1325,14 +1359,16 @@ impl GlassApp {
             SysMemPitch: 0,
             SysMemSlicePitch: 0,
         };
-        let mut ibd = D3D11_BUFFER_DESC::default();
-        ibd.ByteWidth = std::mem::size_of::<[u32; 6]>() as u32;
-        ibd.BindFlags = D3D11_BIND_INDEX_BUFFER.0 as u32;
-        let quad_ib = dev_create_buffer(&device, &ibd, Some(&idata))
+        let ibd = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<[u32; 6]>() as u32,
+            BindFlags: D3D11_BIND_INDEX_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let quad_ib = dev_create_buffer(device, &ibd, Some(&idata))
             .map_err(|e| e.to_string())?;
 
         let layout = [D3D11_INPUT_ELEMENT_DESC {
-            SemanticName: windows::core::PCSTR(b"POSITION\0".as_ptr()),
+            SemanticName: windows::core::PCSTR(c"POSITION".as_ptr() as *const u8),
             SemanticIndex: 0,
             Format: DXGI_FORMAT_R32G32_FLOAT,
             InputSlot: 0,
@@ -1340,25 +1376,29 @@ impl GlassApp {
             InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
             InstanceDataStepRate: 0,
         }];
-        let glass_layout = dev_create_input_layout(&device, &layout, &glass_vs_bytes)
+        let glass_layout = dev_create_input_layout(device, &layout, &glass_vs_bytes)
             .map_err(|e| e.to_string())?;
 
-        let mut sam = D3D11_SAMPLER_DESC::default();
-        sam.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-        sam.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sam.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sam.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sam.MaxLOD = f32::MAX;
-        let linear_clamp = dev_create_sampler_state(&device, &sam)
+        let sam = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let linear_clamp = dev_create_sampler_state(device, &sam)
             .map_err(|e| e.to_string())?;
 
-        let mut blend = D3D11_BLEND_DESC::default();
-        blend.IndependentBlendEnable = false.into();
+        let mut blend = D3D11_BLEND_DESC {
+            IndependentBlendEnable: false.into(),
+            ..Default::default()
+        };
         for rt in &mut blend.RenderTarget {
             rt.BlendEnable = false.into();
             rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
         }
-        let blend_off = dev_create_blend_state(&device, &blend)
+        let blend_off = dev_create_blend_state(device, &blend)
             .map_err(|e| e.to_string())?;
         for rt in &mut blend.RenderTarget {
             rt.BlendEnable = true.into();
@@ -1369,15 +1409,15 @@ impl GlassApp {
             rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
             rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
         }
-        let blend_on = dev_create_blend_state(&device, &blend)
+        let blend_on = dev_create_blend_state(device, &blend)
             .map_err(|e| e.to_string())?;
-        let blend_off = blend_off;
-        let blend_on = blend_on;
 
-        let mut rast = D3D11_RASTERIZER_DESC::default();
-        rast.CullMode = D3D11_CULL_NONE;
-        rast.FillMode = D3D11_FILL_SOLID;
-        let raster_no_cull = dev_create_rasterizer_state(&device, &rast)
+        let rast = D3D11_RASTERIZER_DESC {
+            CullMode: D3D11_CULL_NONE,
+            FillMode: D3D11_FILL_SOLID,
+            ..Default::default()
+        };
+        let raster_no_cull = dev_create_rasterizer_state(device, &rast)
             .map_err(|e| e.to_string())?;
         Ok(Pipeline { fs_vs, glass_vs, composite_ps, background_ps, glass_ps, simple_cb, glass_cb, quad_vb, quad_ib, linear_clamp, blend_off, blend_on, raster_no_cull, glass_layout })
     }
@@ -1503,7 +1543,7 @@ impl GlassApp {
                     ms.pData as *mut u8,
                     std::mem::size_of::<T>(),
                 );
-                let _ = self.context.Unmap(buf, 0);
+                self.context.Unmap(buf, 0);
             }
         }
     }
@@ -1513,9 +1553,10 @@ impl GlassApp {
     unsafe {
         let old_idx = self.clean_current;
         let new_idx = 1 - old_idx;
-        let mut cb = SimpleCbData::default();
-        cb.a = self.window_uv_rect(true);
-        cb.b[0] = if masked { 1.0 } else { 0.0 };
+        let cb = SimpleCbData {
+            a: self.window_uv_rect(true),
+            b: [if masked { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        };
 
         let vp = D3D11_VIEWPORT {
             TopLeftX: 0.0,
@@ -1747,8 +1788,10 @@ impl GlassApp {
             }
             return;
         }
-        let mut cb = SimpleCbData::default();
-        cb.a = self.window_uv_rect(false);
+        let cb = SimpleCbData {
+            a: self.window_uv_rect(false),
+            b: [0.0; 4],
+        };
         let vp = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -1758,7 +1801,7 @@ impl GlassApp {
             MaxDepth: 1.0,
         };
         self.context.RSSetViewports(Some(&[vp]));
-        self.context.OMSetRenderTargets(Some(&[self.back_rtv.clone()]), None::<&ID3D11DepthStencilView>);
+        self.context.OMSetRenderTargets(Some(std::slice::from_ref(&self.back_rtv)), None::<&ID3D11DepthStencilView>);
         self.context.OMSetBlendState(Some(&self.blend_off), None::<&[f32; 4]>, 0xFFFF_FFFF);
         self.context.RSSetState(Some(&self.raster_no_cull));
         self.context.VSSetShader(Some(&self.fs_vs), None::<&[Option<ID3D11ClassInstance>]>);
@@ -1804,19 +1847,21 @@ impl GlassApp {
         let margin = PANEL_MARGIN;
 
         for r in rects {
-            let mut cb = GlassCbData::default();
-            cb.rect = [r.min[0], r.min[1], r.min[0] + r.size[0], r.min[1] + r.size[1]];
-            cb.radii[0] = r.radius;
-            cb.clean_rect_uv = client_uv;
-            cb.window_size = [self.client_w as f32, self.client_h as f32, 0.0, 0.0];
-            cb.params1 = [
-                blur_lod,
-                refr_height,
-                self.glass.refraction_px,
-                self.glass.dispersion,
-            ];
-            cb.params2 = [1.0, 1.0, 1.0, self.glass.tint_alpha];
-            cb.params3 = [1.0, 1.0, 0.0, 0.0]; // shadow, highlight
+            let cb = GlassCbData {
+                rect: [r.min[0], r.min[1], r.min[0] + r.size[0], r.min[1] + r.size[1]],
+                radii: [r.radius, 0.0, 0.0, 0.0],
+                clean_rect_uv: client_uv,
+                window_size: [self.client_w as f32, self.client_h as f32, 0.0, 0.0],
+                params1: [
+                    blur_lod,
+                    refr_height,
+                    self.glass.refraction_px,
+                    self.glass.dispersion,
+                ],
+                params2: [1.0, 1.0, 1.0, self.glass.tint_alpha],
+                params3: [1.0, 1.0, 0.0, 0.0], // shadow, highlight
+                ..Default::default()
+            };
 
             let verts: [[f32; 2]; 4] = [
                 [r.min[0] - margin, r.min[1] - margin],
@@ -1836,7 +1881,7 @@ impl GlassApp {
                         ms.pData as *mut u8,
                         std::mem::size_of::<[[f32; 2]; 4]>(),
                     );
-                    let _ = self.context.Unmap(&self.quad_vb, 0);
+                    self.context.Unmap(&self.quad_vb, 0);
                 }
             }
             self.write_cb(&self.glass_cb, &cb);
@@ -1930,7 +1975,7 @@ impl GlassApp {
                     let old = self.sample_staging[self.sample_active as usize]
                         .clone()
                         .unwrap();
-                    let _ = self.context.Unmap(&old, 0);
+                    self.context.Unmap(&old, 0);
                     self.sample_ptr[self.sample_active as usize] = std::ptr::null();
                 }
                 self.sample_ptr[pending] = ms.pData as *const u8;
@@ -1978,7 +2023,7 @@ impl GlassApp {
             for i in 0..2 {
                 if !self.sample_ptr[i].is_null() {
                     if let Some(s) = &self.sample_staging[i] {
-                        let _ = self.context.Unmap(s, 0);
+                        self.context.Unmap(s, 0);
                     }
                     self.sample_ptr[i] = std::ptr::null();
                 }
@@ -1993,15 +2038,20 @@ impl GlassApp {
         }
         let target = if self.sample_active == 0 { 1 } else { 0 };
         if self.sample_staging[target].is_none() {
-            let mut sd = D3D11_TEXTURE2D_DESC::default();
-            sd.Width = mw;
-            sd.Height = mh;
-            sd.MipLevels = 1;
-            sd.ArraySize = 1;
-            sd.Format = desc.Format;
-            sd.SampleDesc.Count = 1;
-            sd.Usage = D3D11_USAGE_STAGING;
-            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let sd = D3D11_TEXTURE2D_DESC {
+                Width: mw,
+                Height: mh,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    ..Default::default()
+                },
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
             match dev_create_texture2d(&self.device, &sd, None) {
                 Ok(t) => self.sample_staging[target] = Some(t),
                 Err(_) => return have_sample(self),
@@ -2010,7 +2060,7 @@ impl GlassApp {
         if !self.sample_ptr[target].is_null() {
             // idle slot still mapped from before
             if let Some(s) = &self.sample_staging[target] {
-                let _ = self.context.Unmap(s, 0);
+                self.context.Unmap(s, 0);
             }
             self.sample_ptr[target] = std::ptr::null();
         }
@@ -2035,7 +2085,7 @@ impl GlassApp {
         for i in 0..2 {
             if !self.sample_ptr[i].is_null() {
                 if let Some(s) = &self.sample_staging[i] {
-                    let _ = self.context.Unmap(s, 0);
+                    self.context.Unmap(s, 0);
                 }
                 self.sample_ptr[i] = std::ptr::null();
             }
@@ -2443,7 +2493,7 @@ unsafe extern "system" fn dataobj_get_data(
         return DV_E_FORMATETC;
     };
     unsafe {
-        (*pmedium).tymed = (TYMED_HGLOBAL.0 as u32) as u32;
+        (*pmedium).tymed = TYMED_HGLOBAL.0 as u32;
         (*pmedium).u = STGMEDIUM_0 { hGlobal: block };
         (*pmedium).pUnkForRelease = std::mem::ManuallyDrop::new(None);
     }

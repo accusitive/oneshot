@@ -91,21 +91,11 @@ impl Updater {
     /// launched and the settings window should close so it can run.
     pub fn poll(&mut self) -> bool {
         let Some(rx) = self.rx.as_ref() else { return false };
-        let mut event = None;
-        let mut disconnected = false;
-        loop {
-            match rx.try_recv() {
-                Ok(ev) => {
-                    event = Some(ev);
-                    break;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            }
-        }
+        let (event, disconnected) = match rx.try_recv() {
+            Ok(ev) => (Some(ev), false),
+            Err(TryRecvError::Empty) => (None, false),
+            Err(TryRecvError::Disconnected) => (None, true),
+        };
         if let Some(event) = event {
             self.rx = None;
             match event {

@@ -490,7 +490,7 @@ mod tests {
         let loaded = load_settings(&dir);
         assert_eq!(loaded.hotkeys, settings.hotkeys);
         assert_eq!(loaded.save_dir, settings.save_dir);
-        assert_eq!(loaded.check_updates, false);
+        assert!(!loaded.check_updates);
         assert_eq!(loaded.glass, settings.glass);
         assert_eq!(loaded.extra, settings.extra);
         let _ = std::fs::remove_dir_all(&dir);

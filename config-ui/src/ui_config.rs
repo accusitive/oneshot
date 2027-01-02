@@ -37,6 +37,13 @@ pub const PANEL_WIDTH: f32 = 440.0;
 pub const PANEL_HEIGHT_COLLAPSED: f32 = 560.0;
 pub const PANEL_RADIUS: f32 = 18.0;
 
+type BackdropLumaFn = Rc<dyn Fn([f32; 2], [f32; 2]) -> f32>;
+type BrowseSaveDirFn = Rc<dyn Fn(&mut String) -> bool>;
+type ApplyAndSaveFn = Rc<dyn Fn(&Settings) -> Result<(), String>>;
+type CreateTextureFn = Rc<dyn Fn(u32, u32, &[u8]) -> Option<TextureId>>;
+type RevealScreenshotFn = Rc<dyn Fn(&Path) -> Result<(), String>>;
+type DragImageOutFn = Rc<dyn Fn(&Path)>;
+
 /// Platform services supplied by the platform main (windows.rs on
 /// Windows, linux.rs on Linux). All callbacks are single-threaded
 /// (`Rc`) except the clipboard copy, which runs on the
@@ -44,9 +51,9 @@ pub const PANEL_RADIUS: f32 = 18.0;
 pub struct PlatformServices {
     /// Mean sRGB luminance (0..1) of the desktop behind a client-space
     /// rect; drives per-widget light/dark text inversion. Unset = dark.
-    pub backdrop_luma: Option<Rc<dyn Fn([f32; 2], [f32; 2]) -> f32>>,
-    pub browse_save_dir: Option<Rc<dyn Fn(&mut String) -> bool>>,
-    pub apply_and_save: Option<Rc<dyn Fn(&Settings) -> Result<(), String>>>,
+    pub backdrop_luma: Option<BackdropLumaFn>,
+    pub browse_save_dir: Option<BrowseSaveDirFn>,
+    pub apply_and_save: Option<ApplyAndSaveFn>,
     /// Physical down-state of a key, polled directly from the OS
     /// (GetAsyncKeyState on Windows, XQueryKeymap on Linux) for hotkey
     /// recording: a combo the daemon has grabbed globally is eaten by
@@ -58,16 +65,16 @@ pub struct PlatformServices {
     /// GPU thumbnails from decoded RGBA (DX11 shader-resource views
     /// on Windows, GL textures on Linux) and are only ever called on
     /// the rendering thread, a bounded number per frame.
-    pub create_texture: Option<Rc<dyn Fn(u32, u32, &[u8]) -> Option<TextureId>>>,
+    pub create_texture: Option<CreateTextureFn>,
     pub destroy_texture: Option<Rc<dyn Fn(TextureId)>>,
     pub copy_screenshot: Option<CopyFn>,
-    pub reveal_screenshot: Option<Rc<dyn Fn(&Path) -> Result<(), String>>>,
+    pub reveal_screenshot: Option<RevealScreenshotFn>,
     /// Begin a native drag of the image file out of the panel (so it
     /// can be dropped on Telegram/Discord/Explorer...). Called on the
     /// UI thread once a thumbnail press turns into a drag past the
     /// threshold; runs the OS drag loop, so it only returns when the
     /// drag ends. Unset on platforms without drag-out.
-    pub drag_image_out: Option<Rc<dyn Fn(&Path)>>,
+    pub drag_image_out: Option<DragImageOutFn>,
 }
 
 /// One row of the filmstrip. `pending_rgba` holds a decoded
@@ -754,7 +761,7 @@ fn draw_recent_screenshots(ui: &Ui, state: &mut ConfigUiState, services: &Platfo
                 &state.recent_status.clone(),
             )
         };
-        ui.text_colored(color, &state.recent_status.clone());
+        ui.text_colored(color, state.recent_status.clone());
     } else {
         let avail = ui.content_region_avail()[0] - 140.0;
         let mut line = ellipsize_to_width(ui, &eff_dir, avail);
@@ -947,9 +954,9 @@ fn draw_recent_strip(
             ui.tooltip(|| {
                 ui.text(&filename);
                 if ow > 0 {
-                    ui.text_disabled(&format!("{ow}x{oh}  ·  {}", format_file_size(size)));
+                    ui.text_disabled(format!("{ow}x{oh}  ·  {}", format_file_size(size)));
                 } else {
-                    ui.text_disabled(&format_file_size(size));
+                    ui.text_disabled(format_file_size(size));
                 }
                 if !display_dt.is_empty() {
                     ui.text_disabled(&display_dt);

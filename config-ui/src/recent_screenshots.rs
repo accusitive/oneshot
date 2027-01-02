@@ -101,7 +101,7 @@ pub fn decode_png_file_to_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), Strin
 
     let mut rgba = vec![255u8; width as usize * height as usize * 4];
     for (dst, src) in rgba
-        .chunks_exact_mut(4)
+        .as_chunks_mut::<4>().0.iter_mut()
         .zip(raw.chunks_exact(out_channels))
     {
         match out_channels {

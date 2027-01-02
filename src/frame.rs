@@ -32,7 +32,7 @@ impl Frame {
             pixels.copy_within(b..b + stride, a);
             pixels[b..b + stride].copy_from_slice(&row);
         }
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         Frame { width, height, pixels }
