@@ -14,7 +14,8 @@ use imgui::{
     StyleVar, TextureId, TreeNodeFlags, Ui, WindowFlags,
 };
 
-use crate::config_file::{validate_hotkey_spec, GlassStyle, Settings};
+use crate::config_file::Settings;
+use oneshot_common::{parse_hotkey, GlassStyle};
 use crate::recent_screenshots::{CopyFn, RecentScreenshots, ScreenshotEntryInfo};
 
 /// A glass panel rectangle, filled in by `draw_config_ui`. The
@@ -1415,7 +1416,7 @@ fn draw_panel(
         let spec = trim_copy(&state.hotkey_rows[i]).to_string();
         if !spec.is_empty() {
             any_nonempty = true;
-            if let Err(error) = validate_hotkey_spec(&spec) {
+            if let Err(error) = parse_hotkey(&spec) {
                 any_invalid = true;
                 let color = accent_at(
                     ui,
@@ -1506,7 +1507,7 @@ fn draw_panel(
 
     // Liquid-glass tuning, tucked under a collapsed tree node so the
     // common path stays short. Defaults: blur 25, refraction 8,
-    // dispersion 0.63, tint 0 (see GlassStyle in config_file.rs).
+    // dispersion 0.63, tint 0 (see GlassStyle in oneshot_common).
     draw_separator(ui, services);
     {
         let pos = ui.cursor_screen_pos();

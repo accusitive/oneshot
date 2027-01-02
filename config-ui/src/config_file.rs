@@ -1,37 +1,23 @@
-//! The persisted-configuration layer for the settings window: reads
-//! and writes the per-user `config.ini` (`%LOCALAPPDATA%\oneshot\` on
-//! Windows, `$XDG_CONFIG_HOME/oneshot/` or `~/.config/oneshot/` on
-//! Linux), a flat `key = value` text format (with `#` comments). The
-//! daemon (`oneshot::config`) parses the same file for its own
-//! settings; this module additionally owns the editor-only concerns:
-//! built-in defaults layered under the file, verbatim preservation of
-//! unknown keys across a save, autostart, and the daemon-reload ping.
+//! The editor-only layer over the persisted configuration: the
+//! settings window reads and writes the per-user `config.ini`
+//! (`%LOCALAPPDATA%\oneshot\` on Windows, `$XDG_CONFIG_HOME/oneshot/`
+//! or `~/.config/oneshot/` on Linux), a flat `key = value` text
+//! format (with `#` comments).
+//!
+//! Parsing is *not* reimplemented here: the shared
+//! `oneshot_common` crate is the single owner of the file syntax —
+//! `GlassStyle` and its ranges, hotkey specs, booleans, `glass.*`
+//! floats, and the config-file location. This module layers the
+//! editor's built-in defaults and platform state (autostart) under
+//! the parsed file, owns writing the file back (preserving unknown
+//! keys verbatim), and the daemon-reload ping. A consequence of the
+//! shared parser: invalid lines (including unparseable hotkeys) are
+//! dropped exactly as the daemon drops them, rather than being
+//! shown in the editor for repair.
 
 use std::path::{Path, PathBuf};
 
-/// Liquid-glass appearance of this window. The defaults are the
-/// preferred look; the values live in the config file and are edited
-/// from the "Liquid glass" section of the settings panel. (On Linux
-/// there is no desktop-duplication backdrop to refract; the sliders
-/// still persist and tint the flat panel.)
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GlassStyle {
-    pub blur_radius_px: f32,
-    pub refraction_px: f32,
-    pub dispersion: f32,
-    pub tint_alpha: f32,
-}
-
-impl Default for GlassStyle {
-    fn default() -> Self {
-        GlassStyle {
-            blur_radius_px: 25.0,
-            refraction_px: 8.0,
-            dispersion: 0.63,
-            tint_alpha: 0.0,
-        }
-    }
-}
+use oneshot_common::{default_hotkeys, parse_config_text, GlassStyle};
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -62,74 +48,6 @@ fn trim(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_ascii_whitespace())
 }
 
-fn parse_bool(value: &str) -> Option<bool> {
-    match trim(value).to_ascii_lowercase().as_str() {
-        "true" | "1" | "on" | "yes" => Some(true),
-        "false" | "0" | "off" | "no" => Some(false),
-        _ => None,
-    }
-}
-
-/// `strtof`-flavoured parse: the longest valid numeric prefix wins
-/// ("25px" parses as 25, as it did under the C++ editor).
-fn parse_clamped_float(value: &str, lo: f32, hi: f32) -> Option<f32> {
-    let v = trim(value);
-    let lower = v.to_ascii_lowercase();
-    let prefix_len = if lower.starts_with("infinity") {
-        8
-    } else if lower.starts_with("inf") || lower.starts_with("nan") {
-        3
-    } else {
-        let mut end = 0;
-        let bytes = v.as_bytes();
-        // optional sign
-        if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
-            end += 1;
-        }
-        let mut seen_digit = false;
-        let mut seen_dot = false;
-        while end < bytes.len() {
-            match bytes[end] {
-                b'0'..=b'9' => {
-                    seen_digit = true;
-                    end += 1;
-                }
-                b'.' if !seen_dot => {
-                    seen_dot = true;
-                    end += 1;
-                }
-                b'e' | b'E' if seen_digit => {
-                    end += 1;
-                    if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
-                        end += 1;
-                    }
-                    let exp_start = end;
-                    while end < bytes.len() && bytes[end].is_ascii_digit() {
-                        end += 1;
-                    }
-                    if end == exp_start {
-                        end -= 1; // dangling exponent marker is not part of the number
-                        if bytes[end] == b'+' || bytes[end] == b'-' {
-                            end -= 1;
-                        }
-                    }
-                    break;
-                }
-                _ => break,
-            }
-        }
-        if !seen_digit {
-            return None;
-        }
-        end
-    };
-    let parsed: f32 = v[..prefix_len].parse().ok()?;
-    if !parsed.is_finite() {
-        return None;
-    }
-    Some(parsed.clamp(lo, hi))
-}
-
 fn format_float(v: f32) -> String {
     // Mirrors the C++ "%.3f, then strip trailing zeros and dot".
     let mut s = format!("{v:.3}");
@@ -155,28 +73,6 @@ fn get_env(name: &str) -> Option<String> {
     }
 }
 
-/// Directory holding `config.ini`: `%LOCALAPPDATA%\oneshot` (Windows),
-/// `$XDG_CONFIG_HOME/oneshot` or `~/.config/oneshot` (Linux).
-pub fn config_dir() -> PathBuf {
-    #[cfg(windows)]
-    let base = match get_env("LOCALAPPDATA") {
-        Some(local) => PathBuf::from(local),
-        None => match get_env("USERPROFILE") {
-            Some(profile) => PathBuf::from(profile).join("AppData").join("Local"),
-            None => PathBuf::from("."),
-        },
-    };
-    #[cfg(not(windows))]
-    let base = match get_env("XDG_CONFIG_HOME") {
-        Some(xdg) => PathBuf::from(xdg),
-        None => match get_env("HOME") {
-            Some(home) => PathBuf::from(home).join(".config"),
-            None => PathBuf::from(".config"),
-        },
-    };
-    base.join("oneshot")
-}
-
 /// Default Ctrl+S directory: `~/Pictures/Screenshots` (empty when the
 /// home directory env var is unset).
 pub fn default_save_dir() -> String {
@@ -195,15 +91,17 @@ pub fn default_save_dir() -> String {
 }
 
 /// Load settings with file values layered over built-in defaults
-/// (default hotkeys, Pictures\Screenshots, update checks on,
-/// autostart from the current platform state). A missing file is not
-/// an error.
+/// (the daemon's default hotkeys, Pictures\Screenshots, update
+/// checks on, autostart from the current platform state). A missing
+/// file is not an error. The file itself is parsed by the shared
+/// `oneshot_common::parse_config_text`; this only translates its
+/// result into the editor's string-based `Settings` view.
 pub fn load_settings(dir: &Path) -> Settings {
     let mut s = Settings {
-        hotkeys: vec![
-            "printscreen".to_string(),
-            "ctrl+alt+shift+s".to_string(),
-        ],
+        hotkeys: default_hotkeys()
+            .iter()
+            .map(|hk| hk.to_spec_string())
+            .collect(),
         save_dir: default_save_dir(),
         autostart: read_autostart(),
         check_updates: true,
@@ -216,64 +114,24 @@ pub fn load_settings(dir: &Path) -> Settings {
         Err(_) => return s,
     };
 
-    let mut file_hotkeys = false;
-    for line in text.lines() {
-        let trimmed = trim(line);
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some(eq) = trimmed.find('=') else {
-            continue; // daemon warns; editor ignores
-        };
-        let key = trim(&trimmed[..eq]).to_ascii_lowercase();
-        let value = trim(&trimmed[eq + 1..]);
-        match key.as_str() {
-            "hotkey" => {
-                if !file_hotkeys {
-                    s.hotkeys.clear();
-                    file_hotkeys = true;
-                }
-                if s.hotkeys.len() < 8 {
-                    s.hotkeys.push(value.to_string());
-                }
-            }
-            "save_dir" => s.save_dir = value.to_string(),
-            "autostart" => {
-                if let Some(b) = parse_bool(value) {
-                    s.autostart = b;
-                }
-            }
-            "check_updates" => {
-                if let Some(b) = parse_bool(value) {
-                    s.check_updates = b;
-                }
-            }
-            "glass.blur_radius_px" => {
-                if let Some(v) = parse_clamped_float(value, 0.0, 64.0) {
-                    s.glass.blur_radius_px = v;
-                }
-            }
-            "glass.refraction_px" => {
-                if let Some(v) = parse_clamped_float(value, 0.0, 40.0) {
-                    s.glass.refraction_px = v;
-                }
-            }
-            "glass.dispersion" => {
-                if let Some(v) = parse_clamped_float(value, 0.0, 2.0) {
-                    s.glass.dispersion = v;
-                }
-            }
-            "glass.tint_alpha" => {
-                if let Some(v) = parse_clamped_float(value, 0.0, 0.5) {
-                    s.glass.tint_alpha = v;
-                }
-            }
-            // Recognized glass keys with unparsable values fall into
-            // the arms above and are ignored like the daemon's, rather
-            // than preserved as unknown keys.
-            _ => s.extra.push((key, value.to_string())),
-        }
+    let (persisted, warnings) = parse_config_text(&text);
+    for w in warnings {
+        eprintln!("oneshot-config: {w} (in {})", dir.join("config.ini").display());
     }
+    if let Some(hotkeys) = persisted.hotkeys {
+        s.hotkeys = hotkeys.iter().map(|hk| hk.to_spec_string()).collect();
+    }
+    if let Some(save_dir) = persisted.save_dir {
+        s.save_dir = save_dir.to_string_lossy().into_owned();
+    }
+    if let Some(autostart) = persisted.autostart {
+        s.autostart = autostart;
+    }
+    if let Some(check_updates) = persisted.check_updates {
+        s.check_updates = check_updates;
+    }
+    s.glass = persisted.glass;
+    s.extra = persisted.extra;
     s
 }
 
@@ -342,61 +200,6 @@ pub fn apply_and_persist(settings: &Settings, dir: &Path) -> Result<(), String> 
     apply_autostart(settings.autostart)?;
     post_reload_to_daemon();
     Ok(())
-}
-
-/// Validate a hotkey spec with the same rules as the daemon's `--key`
-/// parser. `Ok(())` when valid, else a short reason.
-pub fn validate_hotkey_spec(spec_in: &str) -> Result<(), String> {
-    let spec = trim(spec_in);
-    if spec.is_empty() {
-        return Err("empty".to_string());
-    }
-    let parts: Vec<&str> = spec.split('+').map(trim).collect();
-    if parts.iter().any(|p| p.is_empty()) {
-        return Err("empty component".to_string());
-    }
-    for m in &parts[..parts.len() - 1] {
-        let m_lower = m.to_ascii_lowercase();
-        if !matches!(
-            m_lower.as_str(),
-            "ctrl" | "control" | "alt" | "shift" | "super" | "win" | "meta" | "cmd"
-        ) {
-            return Err(format!("unknown modifier \"{m}\""));
-        }
-    }
-    let last = parts[parts.len() - 1];
-    let k = last.to_ascii_lowercase();
-    if k.len() == 1 {
-        let c = k.as_bytes()[0];
-        return if c.is_ascii_alphanumeric() {
-            Ok(())
-        } else {
-            Err(format!("unsupported key \"{last}\""))
-        };
-    }
-    if k.starts_with('f') {
-        // Mirror the daemon: f<digits> in 1..24, anything else starting
-        // with f is an error rather than falling through to named keys.
-        let digits = k.len() > 1 && k[1..].bytes().all(|b| b.is_ascii_digit());
-        if digits {
-            return match k[1..].parse::<i64>() {
-                Ok(n) if (1..=24).contains(&n) => Ok(()),
-                _ => Err("unsupported function key (use f1-f24)".to_string()),
-            };
-        }
-        return Err(format!(
-            "unsupported function key \"{last}\" (use f1-f24)"
-        ));
-    }
-    const NAMED: [&str; 11] = [
-        "print", "printscreen", "prtsc", "prtscr", "snapshot", "insert", "ins", "delete",
-        "del", "home", "end",
-    ];
-    if NAMED.contains(&k.as_str()) {
-        Ok(())
-    } else {
-        Err(format!("unknown key \"{last}\""))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -629,62 +432,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validate_accepts_documented_specs() {
-        for spec in [
-            "printscreen",
-            "ctrl+alt+shift+s",
-            "f9",
-            "F24",
-            "super+shift+s",
-            "a",
-            "0",
-            "ctrl+delete",
-            "alt+home",
-            "PrtScr",
-            "ctrl + alt + shift + s",
-        ] {
-            assert!(validate_hotkey_spec(spec).is_ok(), "{spec}");
-        }
-    }
-
-    #[test]
-    fn validate_rejects_with_documented_reasons() {
-        assert_eq!(validate_hotkey_spec("").unwrap_err(), "empty");
-        assert_eq!(validate_hotkey_spec("ctrl++s").unwrap_err(), "empty component");
-        assert_eq!(
-            validate_hotkey_spec("banana+s").unwrap_err(),
-            "unknown modifier \"banana\""
-        );
-        assert_eq!(
-            validate_hotkey_spec("ctrl+!").unwrap_err(),
-            "unsupported key \"!\""
-        );
-        assert_eq!(
-            validate_hotkey_spec("f25").unwrap_err(),
-            "unsupported function key (use f1-f24)"
-        );
-        assert_eq!(
-            validate_hotkey_spec("florp").unwrap_err(),
-            "unsupported function key \"florp\" (use f1-f24)"
-        );
-        assert_eq!(
-            validate_hotkey_spec("ctrl+banana").unwrap_err(),
-            "unknown key \"banana\""
-        );
-    }
-
-    #[test]
-    fn float_formatting_and_prefix_parsing() {
+    fn float_formatting() {
         assert_eq!(format_float(25.0), "25");
         assert_eq!(format_float(0.63), "0.63");
         assert_eq!(format_float(0.0), "0");
         assert_eq!(format_float(8.5), "8.5");
-        assert_eq!(parse_clamped_float("25px", 0.0, 64.0), Some(25.0));
-        assert_eq!(parse_clamped_float("999", 0.0, 64.0), Some(64.0));
-        assert_eq!(parse_clamped_float("-1", 0.0, 0.5), Some(0.0));
-        assert_eq!(parse_clamped_float("banana", 0.0, 64.0), None);
-        assert_eq!(parse_clamped_float("inf", 0.0, 64.0), None);
-        assert_eq!(parse_clamped_float("1e2", 0.0, 64.0), Some(64.0));
+    }
+
+    #[test]
+    fn load_layers_shared_parser_over_defaults() {
+        // Written by hand, so it exercises the shared parser's
+        // semantics via the editor view: aliases canonicalise
+        // ("PrtScr" -> "printscreen"), an invalid hotkey is dropped
+        // (daemon behaviour), "0.5px" prefix-parses, and the unknown
+        // key is preserved for the next save.
+        let dir = std::env::temp_dir().join(format!(
+            "oneshot-config-test-shared-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.ini"),
+            "hotkey = ctrl+banana+s\nhotkey = PrtScr\nglass.dispersion = 0.5px\nfuture_key = whatever\n",
+        )
+        .unwrap();
+        let loaded = load_settings(&dir);
+        assert_eq!(loaded.hotkeys, vec!["printscreen"]);
+        assert_eq!(loaded.glass.dispersion, 0.5);
+        assert_eq!(loaded.extra, vec![("future_key".to_string(), "whatever".to_string())]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

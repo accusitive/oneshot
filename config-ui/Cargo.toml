@@ -1,7 +1,7 @@
 [package]
 name = "oneshot-config"
 # Keep in sync with the root Cargo.toml (packaging uses it).
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Settings window for oneshot (Dear ImGui panel over winit)"
 license = "MIT"
@@ -11,6 +11,10 @@ name = "oneshot-config"
 path = "src/main.rs"
 
 [dependencies]
+# Shared code (currently the config.ini parser: types, hotkey syntax,
+# glass ranges, file location) — there is intentionally no second
+# copy of it here.
+oneshot-common = { path = "../common" }
 # Dear ImGui: the one C++ dependency that remains (compiled by
 # imgui-sys). Everything around it — windowing (winit), the GL and
 # DX11 renderers, DXGI desktop capture, clipboard/OLE, dialogs — is

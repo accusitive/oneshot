@@ -31,7 +31,7 @@ use winit::event::{Event, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use config_file::GlassStyle;
+use oneshot_common::GlassStyle;
 use ui_config::{draw_config_ui, GlassRect, PlatformServices};
 
 #[derive(Debug, Clone)]
@@ -277,7 +277,7 @@ impl<B: Backend> ApplicationHandler for App<B> {
         // Settings + platform actions for the panel.
         let services = self.backend.as_mut().unwrap().services(&window);
         let mut state = ui_config::ConfigUiState::new();
-        state.init_from_settings(config_file::load_settings(&config_file::config_dir()));
+        state.init_from_settings(config_file::load_settings(&oneshot_common::config_dir()));
         if let Some(copy) = &services.copy_screenshot {
             state.recent.set_copy_fn(copy.clone());
         }

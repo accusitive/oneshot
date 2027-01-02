@@ -1,12 +1,12 @@
 ; oneshot installer (Inno Setup 6). Per-user install: no administrator
 ; rights needed, everything lands under %LOCALAPPDATA%\Programs\oneshot.
 ; Build it with packaging\windows\build.ps1 (or directly:
-;   ISCC.exe /DMyAppVersion=0.5.0 packaging\windows\oneshot.iss ).
+;   ISCC.exe /DMyAppVersion=0.5.1 packaging\windows\oneshot.iss ).
 ; The version must match Cargo.toml; CI passes it in automatically.
 
 #define MyAppName "oneshot"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.0"
+  #define MyAppVersion "0.5.1"
 #endif
 
 [Setup]

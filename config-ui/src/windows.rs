@@ -85,7 +85,8 @@ const DATA_E_FORMATETC: HRESULT = HRESULT(0x80040065u32 as i32);
 
 use imgui::{DrawCmd, DrawData, FontAtlas, Key, TextureId};
 
-use crate::config_file::{self, GlassStyle, Settings};
+use crate::config_file::{self, Settings};
+use oneshot_common::GlassStyle;
 use crate::recent_screenshots::decode_png_file_to_rgba;
 use crate::ui_config::{GlassRect, PlatformServices, PANEL_MARGIN};
 use crate::{Args, Backend, FrameOutcome};
@@ -2933,7 +2934,7 @@ impl Backend for WindowsBackend {
         let hwnd = self.hwnd;
         let glass_rc = self.glass.clone();
         let renderer_rc = self.renderer.clone();
-        let config_dir = config_file::config_dir();
+        let config_dir = oneshot_common::config_dir();
 
         let backdrop_luma = glass_rc.as_ref().map(|g| {
             let g = g.clone();

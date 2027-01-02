@@ -51,7 +51,8 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 
-use crate::config_file::{self, GlassStyle, Settings};
+use crate::config_file::{self, Settings};
+use oneshot_common::GlassStyle;
 use crate::ui_config::{GlassRect, PlatformServices, PANEL_HEIGHT_COLLAPSED, PANEL_MARGIN, PANEL_WIDTH};
 use crate::{Args, Backend, FrameOutcome};
 
@@ -794,7 +795,7 @@ impl Backend for LinuxBackend {
     }
 
     fn services(&mut self, _window: &Window) -> PlatformServices {
-        let config_dir = config_file::config_dir();
+        let config_dir = oneshot_common::config_dir();
         let renderer_rc = self.renderer.clone();
         let poller = self.poller.clone();
 

@@ -1,0 +1,10 @@
+[package]
+name = "oneshot-common"
+# Keep in sync with the root Cargo.toml (packaging uses it).
+version = "0.5.1"
+edition = "2021"
+description = "Code shared by the oneshot daemon and its settings window (currently the config.ini parser)"
+license = "MIT"
+
+[lib]
+name = "oneshot_common"
